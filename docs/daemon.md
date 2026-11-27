@@ -134,7 +134,32 @@ En el host HAOS (no en el complemento SSH), con `XIAOMI_BLE_PEER` definido:
 ```
 
 `--mode inspect` no requiere root ni HCI; `--mode daemon` sí requiere D-Bus y
-sockets HCI del host. **Los permisos/root en HAOS siguen sin verificarse.**
+sockets HCI del host (verificado en HAOS 18.5: `HCI_SOCKET_OK`).
+
+### 5.1 Alta única con ventana explícita (`--commission`)
+
+El daemon normal exige vínculo y nunca empareja. Para dar de alta **solo** al
+peer configurado, sin borrar vínculos y sin JustWorks:
+
+```sh
+# 1. Daemon con GATT/anuncio vivos y ventana de alta (5 min por defecto)
+XIAOMI_BLE_PEER=... /mnt/data/hogpd/hogp-local-pair --mode daemon \
+  --commission --commission-window=5m --api 127.0.0.1:8765
+
+# 2. El TV muestra un PIN al abrir "Añadir mando". Se introduce por el FIFO
+#    0600, sin argv ni logs (el valor no se imprime):
+read -rsp 'PIN del TV: ' PIN; echo
+printf '%s' "$PIN" | ssh -p 22222 -i <clave> root@<host> 'cat > /run/hogpd-passkey.fifo'
+unset PIN
+```
+
+Reglas de la ventana: solo el peer configurado; el agente solo acepta
+`RequestPasskey` (rechaza `RequestConfirmation`, `DisplayPasskey`,
+`RequestAuthorization`, PIN legacy); `Pairable` se activa y se restaura solo;
+el FIFO se crea 0600 y se borra al cerrar; no se llama a `RemoveDevice` ni se
+toca el mando original. Al confirmar el bond, el mismo proceso sigue como
+daemon permanente (no reinicia GATT ni anuncio). Si el bond local ya existía y
+Android no vuelve a emparejar, la ventana caduca sin cambios y se informa.
 
 ## 6. Icono de mando ausente: diagnóstico, no conclusión
 

@@ -29,8 +29,11 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 		os.Exit(3)
 	}
 	if !bonded {
-		fmt.Fprintln(os.Stderr, "HOGPD_BOND_REQUIRED: no hay vínculo Pi-Xiaomi; este modo no empareja ni borra. No se anuncia.")
-		os.Exit(3)
+		if !opts.Commission {
+			fmt.Fprintln(os.Stderr, "HOGPD_BOND_REQUIRED: no hay vínculo Pi-Xiaomi; este modo no empareja ni borra. No se anuncia.")
+			os.Exit(3)
+		}
+		fmt.Println("HOGPD_COMMISSIONING_NO_BOND (ventana explícita; sin borrar vínculos)")
 	}
 	mac, err := net.ParseMAC(address)
 	if err != nil {
@@ -97,6 +100,16 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 	go func() { _ = srv.Serve(ln) }()
+
+	if opts.Commission {
+		if err := d.startCommission(time.Now().Add(opts.CommissionBy), opts.PasskeyFIFO); err != nil {
+			fmt.Fprintln(os.Stderr, "HOGPD_COMMISSION_START_FAILED:", err)
+			d.unregisterGATT()
+			_ = srv.Close()
+			os.Exit(5)
+		}
+		defer d.finishCommission("shutdown")
+	}
 
 	d.refresh()
 	go d.monitor()

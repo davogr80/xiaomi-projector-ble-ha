@@ -15,6 +15,11 @@ type daemonOptions struct {
 	APIAddr    string
 	ExtraGATT  bool
 	LayoutFile string
+	// Commission opens an explicit, time-bounded pairing window for the one
+	// configured peer. It never removes bonds and is off by default.
+	Commission   bool
+	CommissionBy time.Duration
+	PasskeyFIFO  string
 }
 
 type daemon struct {
@@ -42,6 +47,14 @@ type daemon struct {
 	armed      bool
 	captured   bool
 	captureGen uint64
+
+	// Explicit commissioning window. Only the configured peer can use it; the
+	// window ends on the first successful passkey pairing or on deadline.
+	commissioning   bool
+	commissionUntil time.Time
+	passkeyFIFO     string
+	pairSeen        bool
+	pairableChanged bool
 
 	lastKey      string
 	lastKeyAt    time.Time
@@ -83,6 +96,7 @@ func (d *daemon) Status() daemonStatus {
 		MonitorOK:         snap.monitorOK,
 		Blocked:           d.blocked,
 		LayoutFingerprint: d.layoutFP,
+		Commissioning:     d.commissioning,
 		LastKey:           d.lastKey,
 		KeysAccepted:      d.keysAccepted,
 		KeysRejected:      d.keysRejected,

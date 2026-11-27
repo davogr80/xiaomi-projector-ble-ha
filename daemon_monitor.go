@@ -28,7 +28,11 @@ func (d *daemon) refresh() {
 		case d.bluezStale:
 			d.blocked = blockBlueZRestart
 		case !bonded:
-			d.blocked = blockBondMissing
+			if d.commissioning {
+				d.blocked = blockCommissioning
+			} else {
+				d.blocked = blockBondMissing
+			}
 		case !snap.monitorOK:
 			d.blocked = blockMonitorDown
 		case !snap.tracked:
@@ -87,6 +91,11 @@ func (d *daemon) wantAdvertising() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	snap := d.obs.snapshot()
+	if d.commissioning && !d.bluezStale && snap.monitorOK && !snap.tracked {
+		// While commissioning, advertising is the only way the peer can find
+		// the device. It never implies a bond exists yet.
+		return true
+	}
 	return d.bonded && !d.bluezStale && snap.monitorOK && !snap.tracked
 }
 
@@ -98,6 +107,7 @@ func (d *daemon) monitor() {
 	defer tick.Stop()
 	for range tick.C {
 		d.refresh()
+		d.commissionCheck()
 
 		snap := d.obs.snapshot()
 		d.mu.Lock()

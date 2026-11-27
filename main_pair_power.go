@@ -38,6 +38,9 @@ func main() {
 	apiAddr := flag.String("api", "127.0.0.1:8765", "dirección loopback de la API del modo daemon")
 	hogpExtra := flag.Bool("hogp-extra", false, "añadir HID Control Point (2A4C) y Protocol Mode (2A4E), no probados en físico")
 	layoutFile := flag.String("layout-file", "", "registrar y comparar la huella de handles GATT entre arranques")
+	commission := flag.Bool("commission", false, "ventana explícita de alta para el peer configurado; no borra vínculos")
+	commissionBy := flag.Duration("commission-window", 5*time.Minute, "duración máxima de la ventana de alta")
+	passkeyFIFO := flag.String("passkey-fifo", "/run/hogpd-passkey.fifo", "FIFO 0600 para introducir el passkey sin argv ni logs")
 	flag.Parse()
 	// Deja que el adaptador termine transiciones previas (p. ej. parada de
 	// publicidad de un ensayo anterior) antes de tocar el controlador.
@@ -96,7 +99,10 @@ func main() {
 		return
 	}
 	if *mode == "daemon" {
-		runDaemon(c, peer, address, daemonOptions{APIAddr: *apiAddr, ExtraGATT: *hogpExtra, LayoutFile: *layoutFile})
+		runDaemon(c, peer, address, daemonOptions{
+			APIAddr: *apiAddr, ExtraGATT: *hogpExtra, LayoutFile: *layoutFile,
+			Commission: *commission, CommissionBy: *commissionBy, PasskeyFIFO: *passkeyFIFO,
+		})
 		return
 	}
 	if *mode == "observe" || *mode == "pair-power" || *mode == "keys" || *mode == "pair-keys" {

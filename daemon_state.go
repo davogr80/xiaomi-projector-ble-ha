@@ -13,6 +13,7 @@ const (
 	blockNotConnected     = "peer_not_connected"
 	blockBusy             = "busy"
 	blockBlueZRestart     = "bluez_restarted"
+	blockCommissioning    = "commissioning"
 )
 
 // gateState is the coherent set of facts needed to decide whether a report may
@@ -101,6 +102,7 @@ type daemonStatus struct {
 	MonitorOK         bool   `json:"monitor_ok"`
 	Blocked           string `json:"blocked,omitempty"`
 	LayoutFingerprint string `json:"layout_fingerprint,omitempty"`
+	Commissioning     bool   `json:"commissioning,omitempty"`
 	LastKey           string `json:"last_key,omitempty"`
 	LastKeyAt         string `json:"last_key_at,omitempty"`
 	KeysAccepted      uint64 `json:"keys_accepted"`
