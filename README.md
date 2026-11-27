@@ -70,3 +70,7 @@ Script de referencia (no publicado con direcciones reales): `xiaomi_pair_power.p
 - La desconexión BLE con `reason=0x08` (supervision timeout) tras emitir Power coincide con el apagado real; verificar siempre con una señal independiente (p. ej. pérdida de ADB/TCP al proyector), nunca solo con `POWER_SIGNAL_EMITTED`.
 
 Detalle completo, con cronología y los ensayos fallidos previos, en la nota de Obsidian del proyecto (fuera de este repo) y en [docs/field-notes.md](docs/field-notes.md).
+
+## Botones verificados: flechas y Aceptar recibidos por Android
+
+Repitiendo el mismo patrón de alta (`xiaomi_pair_keys.py`, modo `pair-keys`) y enviando, tras `HOGP_SUBSCRIBED`, derecha/izquierda/abajo/arriba/aceptar en vez de Power, `getevent -lt` en Android capturó las diez transiciones exactas (`KEY_RIGHT`, `KEY_LEFT`, `KEY_DOWN`, `KEY_UP`, `KEY_ENTER`, cada una `DOWN`/`UP`) en el orden enviado. ADB solo observó. **Sin repetir el alta completa (sin pedir PIN de nuevo), Android no llega a suscribirse** al reconectar solo; forzar «Añadir mando» sobre un vínculo ya existente provoca un bucle de conectar/desconectar en vez de ayudar. Detalle en [docs/field-notes.md](docs/field-notes.md).

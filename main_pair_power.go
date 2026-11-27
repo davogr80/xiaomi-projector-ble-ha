@@ -41,8 +41,8 @@ func main() {
 	// Deja que el adaptador termine transiciones previas (p. ej. parada de
 	// publicidad de un ensayo anterior) antes de tocar el controlador.
 	time.Sleep(2 * time.Second)
-	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe" && *mode != "pair-power") {
-		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe o pair-power")
+	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe" && *mode != "pair-power" && *mode != "keys" && *mode != "pair-keys") {
+		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe, pair-power, keys o pair-keys")
 		os.Exit(2)
 	}
 	address := os.Getenv("XIAOMI_BLE_PEER")
@@ -89,7 +89,7 @@ func main() {
 		fmt.Printf("BLUEZ_READ_OK Paired=%v Bonded=%v Connected=%v\n", d["Paired"].Value(), d["Bonded"].Value(), d["Connected"].Value())
 		return
 	}
-	if *mode == "observe" || *mode == "pair-power" {
+	if *mode == "observe" || *mode == "pair-power" || *mode == "keys" || *mode == "pair-keys" {
 		mac, _ := net.ParseMAC(address)
 		stop, err := observeLink(mac)
 		if err != nil {
@@ -133,7 +133,7 @@ func main() {
 	pnp := dis + "/pnp"
 	add(dis, "org.bluez.GattService1", map[string]interface{}{"UUID": "180a", "Primary": true})
 	add(pnp, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": "2a50", "Service": dis, "Flags": []string{"read"}})
-	if err := c.Export(pnpValue{peer: peer, trace: *mode == "observe" || *mode == "pair-power"}, pnp, "org.bluez.GattCharacteristic1"); err != nil {
+	if err := c.Export(pnpValue{peer: peer, trace: *mode == "observe" || *mode == "pair-power" || *mode == "keys" || *mode == "pair-keys"}, pnp, "org.bluez.GattCharacteristic1"); err != nil {
 		panic(err)
 	}
 	c.Export(o, root, "org.freedesktop.DBus.ObjectManager")
@@ -142,7 +142,7 @@ func main() {
 		panic(e)
 	}
 	defer b.Call("org.bluez.GattManager1.UnregisterApplication", 0, root)
-	if *mode != "pair-power" {
+	if *mode != "pair-power" && *mode != "keys" {
 		ap := dbus.ObjectPath("/pairing_trial_agent")
 		if e = c.Export(&pairAgent{peer: peer}, ap, "org.bluez.Agent1"); e != nil {
 			panic(e)
@@ -164,17 +164,27 @@ func main() {
 	if *mode == "pair-power" {
 		duration = 150 * time.Second
 	}
+	if *mode == "keys" {
+		duration = 90 * time.Second
+	}
+	if *mode == "pair-keys" {
+		duration = 150 * time.Second
+	}
 	runMode := func() {
 		switch *mode {
 		case "pair-power":
 			runPowerProbe(c, ch, peer, report, liveLink, duration, 130*time.Second)
+		case "keys":
+			runKeysWindow(c, ch, report, liveLink, duration)
+		case "pair-keys":
+			runKeysWindow(c, ch, report, liveLink, duration)
 		case "arrow":
 			runArrowWindow(c, ch, peer, report, duration)
 		default:
 			time.Sleep(duration)
 		}
 	}
-	if liveLink != nil && liveLink.tracked && *mode != "pair" && *mode != "pair-power" {
+	if liveLink != nil && liveLink.tracked && *mode != "pair" && *mode != "pair-power" && *mode != "keys" && *mode != "pair-keys" {
 		fmt.Println("ALREADY_CONNECTED_NO_ADVERTISING")
 		runMode()
 		return
@@ -633,4 +643,40 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 		}
 	}()
 	return func() { unix.Close(fd) }, nil
+}
+
+// Secuencia de teclas inofensiva para verificar que el mando llega a Android:
+// derecha, izquierda, abajo, arriba y aceptar, cada una pulsada y soltada con
+// una pausa. No envía Power ni ninguna tecla con efecto irreversible.
+func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkObserver, duration time.Duration) {
+	deadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(deadline) {
+		if r.subscribed.Load() || (obs != nil && obs.subscribed.Load()) {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !r.subscribed.Load() && (obs == nil || !obs.subscribed.Load()) {
+		fmt.Println("KEYS_NO_SUBSCRIPTION")
+		return
+	}
+	fmt.Println("KEYS_SUBSCRIBED")
+	emit := func(v []byte) error {
+		return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
+	}
+	wait := func() { time.Sleep(200 * time.Millisecond) }
+	for _, k := range []struct {
+		name  string
+		usage byte
+	}{
+		{"RIGHT", 0x4f}, {"LEFT", 0x50}, {"DOWN", 0x51}, {"UP", 0x52}, {"SELECT", 0x28},
+	} {
+		if err := keyboardReport(k.usage, emit, wait); err != nil {
+			fmt.Println("KEY_EMIT_ERROR", k.name)
+		} else {
+			fmt.Println("KEY_SENT", k.name)
+		}
+		time.Sleep(900 * time.Millisecond)
+	}
+	fmt.Println("KEYS_DONE")
 }
