@@ -12,7 +12,11 @@ Go 1.26.4, macOS con herramientas Swift y Python 3.9+, Pi ARM64 con BlueZ recien
 mkdir -p .build
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o .build/hogp-local-pair .
 swiftc mac/XiaomiPairPrompt.swift -o .build/XiaomiPairPrompt
+# Opcional, solo para el ensayo ATT antiguo (xiaomi_att_host_trial.py):
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o .build/hogp-att-host-trial .
 ```
+
+Todos los modos (`pair`, `observe`, `arrow`, `pair-power`, `keys`, `pair-keys`) salen del **mismo** `.build/hogp-local-pair`; el modo se elige con `--mode`. Antes de cualquier acceso ADB o SSH, cada lanzador verifica que el artefacto exacto que va a copiar existe en `.build/`, no está vacío y es un ELF Linux real, e imprime su tamaño y `sha256` (`ARTIFACT_OK ...`). Un binario antiguo con otro nombre en la raíz del repo ya no se acepta.
 
 | Variable | Uso |
 |---|---|
@@ -43,14 +47,16 @@ python3 mac/pair.py --check-config
 
 ## Ensayo de Power por BLE (experimental, no desplegado)
 
-No uses el interruptor ni un comando ADB como sustituto de esta prueba. Verifica primero que el proyector está despierto (`dumpsys power`: `Awake` y pantalla `ON`), que ambos lados conservan el vínculo y que tienes disponible un método de encendido BLE ya verificado. `mac/pair.py` no ejecuta el ciclo ni expone este modo. En el host HAOS, con el binario compilado, `XIAOMI_BLE_PEER` configurado y acceso administrativo temporal ya autorizado:
+No uses el interruptor ni un comando ADB como sustituto de esta prueba. Verifica primero que el proyector está despierto (`dumpsys power`: `Awake` y pantalla `ON`), que ambos lados conservan el vínculo y que tienes disponible un método de encendido BLE ya verificado. `mac/pair.py` no ejecuta el ciclo ni expone este camino.
+
+No existe `--mode power-trial`. El modo del binario es `--mode pair-power`, y el lanzador soportado es `xiaomi_pair_power.py`, que añade preflight (incluida la verificación del artefacto), control positivo de ADB, clasificación del resultado y confirmación del apagado. En el host HAOS, con `.build/hogp-local-pair` compilado, `XIAOMI_BLE_PEER` configurado y acceso administrativo temporal ya autorizado:
 
 ```sh
-./hogp-local-pair --check-host
-./hogp-local-pair --mode power-trial
+.build/hogp-local-pair --check-host
+.build/hogp-local-pair --mode pair-power
 ```
 
-Este modo no habilita `Pairable`, no registra agente de alta y no solicita PIN. Registra el mismo GATT y un anuncio de duración acotada. Exige suscripción activa y que el proyector vinculado sea el único dispositivo conectado al adaptador. No desconecta para provocar una suscripción. Si aparece `POWER_READY_CHECK_AWAKE`, el operador o un lanzador local que acaba de comprobar `Awake` y `ON` puede responder `POWER_AWAKE_VERIFIED` por la entrada estándar en un máximo de seis segundos. Si no se obtiene una lectura válida o cambia el destinatario, no enviar nada. El modo intenta una sola pulsación y liberación, sin retransmitir. `POWER_SIGNAL_EMITTED` no garantiza recepción ni reposo.
+`pair-power` reutiliza el alta: habilita `Pairable` durante una ventana acotada, registra el agente `KeyboardDisplay` (puede pedir el código que muestra el Xiaomi, que se pasa por la entrada estándar) y exige suscripción HOGP activa y que el proyector vinculado sea el único dispositivo conectado al adaptador. No desconecta para provocar la suscripción. Tras la suscripción hace **una sola** pulsación y liberación de Power, sin retransmitir, e informa de `POWER_PRESS_ACCEPTED` solo si la emisión de la pulsación fue aceptada. `POWER_SIGNAL_EMITTED` no garantiza recepción ni reposo.
 
 Para verificar el ciclo, observa `KEY_POWER` en Android sin inyectarlo, confirma reposo con pantalla apagada y estado `Asleep` o, si se apaga la red, con pérdida de TCP/ICMP desde un estado inicial despierto. Solo tras verificar reposo cuenta **120 segundos**; si sigue dormido, invoca el script BLE de despertar previamente verificado y espera `Awake` y `ON`. Tras el arranque vuelve a comprobar ambos vínculos, si aparece de nuevo la Pi como cliente HID y si se pidió un PIN. El método de wake probado restaura el adaptador, pero lo reinicializa temporalmente: anótalo al interpretar una posible pérdida de enlace. Si no hubo envío o no se verificó reposo, no se dispara wake. Nunca cortar la alimentación.
 

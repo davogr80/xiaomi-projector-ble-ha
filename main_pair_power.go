@@ -479,9 +479,10 @@ func runPowerWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *a
 			fmt.Println("POWER_NOT_SENT_NO_AWAKE_CONFIRMATION")
 			return
 		}
-		err := keyboardReport(0x66, func(v []byte) error {
+		fmt.Println("POWER_PRESS_ATTEMPTED")
+		err := keyboardReportTracked(0x66, func(v []byte) error {
 			return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
-		}, func() { time.Sleep(125 * time.Millisecond) })
+		}, func() { time.Sleep(125 * time.Millisecond) }, func() { fmt.Println("POWER_PRESS_ACCEPTED") })
 		if err != nil {
 			fmt.Println("POWER_EMIT_ERROR")
 		} else {

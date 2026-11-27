@@ -8,7 +8,11 @@ import sys
 import threading
 import time
 
+from artifact_check import ATT_AGENT_NAME, agent_path, artifact_line, build_dir, require_artifact
+
 DIR = Path(__file__).resolve().parent
+BINARY = agent_path(DIR, ATT_AGENT_NAME)
+PROMPT = build_dir(DIR) / 'XiaomiPairPrompt'
 KEY = DIR.parent.parent / 'haos-ssh-test.AzWHAy'
 HOST = os.environ['PI_LAN_HOST']
 PEER = os.environ['XIAOMI_BLE_PEER'].upper()
@@ -61,7 +65,11 @@ def port_open():
 def valid(data):
     return re.fullmatch(rb'[0-9]{6}', data) is not None
 
-def preflight():
+def preflight(artifact=None, prompt=False):
+    details = require_artifact(BINARY if artifact is None else artifact)
+    say(artifact_line(details))
+    if prompt and (not PROMPT.is_file() or not os.access(PROMPT, os.X_OK)):
+        raise RuntimeError('Falta la ventana local ejecutable: ' + str(PROMPT))
     for f in ('haos-test', 'haos-test.pub', 'known_hosts'):
         if not (KEY / f).is_file():
             raise RuntimeError('Falta el acceso temporal preparado.')
@@ -73,8 +81,6 @@ def preflight():
         raise RuntimeError('Estado inicial de Bluetooth inesperado.')
     if port_open():
         raise RuntimeError('El puerto temporal ya está abierto; no se reutiliza.')
-    if not (DIR / 'hogp-att-host-trial').is_file() or not os.access(DIR / 'XiaomiPairPrompt', os.X_OK):
-        raise RuntimeError('Falta compilar el agente o la ventana local.')
     say('PREFLIGHT_OK (Xiaomi, adaptador propio, SSH temporal cerrado)')
 
 def android_bond(since):
@@ -91,13 +97,13 @@ def android_bond(since):
     return rows[-1][-1] == '12' if rows else False
 
 def main():
-    preflight()
+    preflight(prompt=True)
     if '--preflight' in sys.argv:
         assert valid(b'000000') and not valid(b'12345') and not valid(b'12345x') and not valid(b'123456\n')
         say('VALIDATOR_OK')
         return 0
     print('LISTO: pulsa Empezar en el diálogo local del Mac cuando estés mirando la proyección.',flush=True)
-    ready = run([str(DIR / 'XiaomiPairPrompt'), '--ready'], timeout=82)
+    ready = run([str(PROMPT), '--ready'], timeout=82)
     if ready.returncode != 0:
         say('CANCELADO ANTES DE ABRIR SSH')
         return 2
@@ -116,7 +122,7 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError('SSH temporal no abrió.')
-        result = run([*TEMP, REMOTE], timeout=14, check=True, input=(DIR / 'hogp-att-host-trial').read_bytes())
+        result = run([*TEMP, REMOTE], timeout=14, check=True, input=BINARY.read_bytes())
         remote_file = result.stdout.decode('ascii').strip()
         if not re.fullmatch(r'/tmp/xiaomi-local-pair\.[a-zA-Z0-9]{6}', remote_file):
             remote_file = ''
@@ -159,7 +165,7 @@ def main():
                 if 'SUSCRIPCION_RECIBIDA' in line or 'HOGP_SUBSCRIBED' in line:
                     subscribed = True
             if line == 'LOCAL_PASSKEY_REQUIRED':
-                pin = run([str(DIR / 'XiaomiPairPrompt')], timeout=25)
+                pin = run([str(PROMPT)], timeout=25)
                 if pin.returncode == 0 and valid(pin.stdout):
                     proc.stdin.write(pin.stdout + b'\n')
                     proc.stdin.flush()

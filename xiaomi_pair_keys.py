@@ -17,9 +17,10 @@ from pathlib import Path
 
 import xiaomi_att_host_trial as lab
 from xiaomi_pair_local import screen_pin, android_bond
+from artifact_check import agent_path, artifact_line, require_artifact
 
 DIR = Path(__file__).resolve().parent
-BINARY = DIR / 'pi-pair-keys'
+BINARY = agent_path(DIR)
 RUN = '''set -eu
 p=$1
 peer=$2
@@ -61,7 +62,9 @@ def hid_info(since):
 
 
 def main():
-    lab.preflight()
+    details = require_artifact(BINARY)
+    say(artifact_line(details))
+    lab.preflight(BINARY)
     if power() != 'Awake':
         raise RuntimeError('El proyector no está despierto.')
     since = lab.run([*lab.ADB, 'shell', 'date', '+%m-%d_%H:%M:%S'], check=True).stdout.decode().strip().replace('_', ' ') + '.000'

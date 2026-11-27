@@ -20,11 +20,12 @@ import time
 from pathlib import Path
 
 import xiaomi_att_host_trial as lab
+from artifact_check import agent_path, artifact_line, require_artifact
 from power_outcome import can_confirm_power_off, classify_attempt
 from xiaomi_pair_local import screen_pin, android_bond
 
 DIR = Path(__file__).resolve().parent
-BINARY = DIR / 'pi-pair-power'
+BINARY = agent_path(DIR)
 MAX_ATTEMPTS = 3
 RUN = '''set -eu
 p=$1
@@ -201,7 +202,9 @@ def attempt_once():
 
 
 def main():
-    lab.preflight()
+    details = require_artifact(BINARY)
+    say(artifact_line(details))
+    lab.preflight(BINARY)
     if power() != 'Awake':
         raise RuntimeError('El proyector no está despierto.')
     for attempt in range(1, MAX_ATTEMPTS + 1):

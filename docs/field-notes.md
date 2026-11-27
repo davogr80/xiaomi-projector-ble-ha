@@ -159,9 +159,26 @@ Continuación de la revisión estática anterior, **sin prueba física**: no se 
 |---|---|
 | `GOOS=linux GOARCH=arm64 go vet ./...` | limpio (el paquete solo compila para Linux: usa `AF_BLUETOOTH`) |
 | `GOOS=linux GOARCH=arm64 go test` (binario ejecutado en Linux arm64) | 11 tests de nivel superior, todos `PASS`; repetido con `-test.count=20`, `PASS` (incluye `TestConcurrentAcceptAndSnapshot`, 10 000 operaciones concurrentes) |
+| `go test -race arrow_gate.go arrow_gate_test.go link_metadata.go link_metadata_test.go` (macOS) | `ok` (suite portable de puertas/snapshot/concurrencia) |
 | `gofmt -l .` | sin salida |
-| `GOOS=linux GOARCH=arm64 go build` | OK, binario `pi-pair-power` generado |
+| `GOOS=linux GOARCH=arm64 go build` | OK, binario `.build/hogp-local-pair` generado |
 | `python3 -m unittest -v test_xiaomi_pair_power` | 8 tests, `OK` |
 | `python3 -m py_compile xiaomi_pair_power.py power_outcome.py` | OK |
 
-**Límites de esta verificación:** no se ejecutó `-race` (compilación cruzada sin cgo) y no hubo ensayo físico. `runPowerWindow` (modo `power`, no usado por el lanzador) sigue sin emitir `POWER_PRESS_ACCEPTED`; su salida se clasifica como ambigua, así que nunca puede auto-confirmar ni auto-reintentar, pero tampoco aprovecha la nueva marca. El motivo de `reason=0x08` tras emitir Power sigue sin explicar.
+**Límites de esta verificación:** la suite portable se ejecutó con `-race`; la compilación cruzada Linux/arm64 no se ejecutó con `-race` (CGO/cross-compiler), aunque sí se verificó el binario de tests en Linux arm64. No hubo ensayo físico. `runPowerWindow` (función legacy no llamada actualmente por `main`) también emite `POWER_PRESS_ATTEMPTED` y `POWER_PRESS_ACCEPTED` según el resultado del envío; sigue sin usar la puerta HCI de `pair-power` y no auto-confirma apagado. El motivo de `reason=0x08` tras emitir Power sigue sin explicar.
+
+## Contrato del artefacto corregido — 27/11/2026 (sin hardware)
+
+Defecto de integración detectado en revisión independiente: `xiaomi_pair_power.py` declaraba `BINARY = DIR / 'pi-pair-power'`, pero llamaba al `preflight()` compartido de `xiaomi_pair_local.py`, que exigía `DIR / 'hogp-local-pair'` en la raíz — mientras el README compila `.build/hogp-local-pair`. Resultado: o el lanzador fallaba antes de uso, o pasaba un preflight que validaba un fichero distinto del que después copiaba. El mismo desajuste existía en el resto: `xiaomi_pair_local.py` subía `DIR/'hogp-local-pair'` (y su comprobación terminaba en un `or False` muerto), `xiaomi_pair_keys.py` usaba `DIR/'pi-pair-keys'`, y `xiaomi_att_host_trial.py` buscaba `DIR/'hogp-att-host-trial'` y `DIR/'XiaomiPairPrompt'` aunque el prompt se compila en `.build/`.
+
+Contrato corregido:
+
+- Nuevo `artifact_check.py`, sin entorno ni dispositivo: `agent_path(root, name)` fija `.build/<name>`, `inspect_artifact()` rechaza ausente, directorio, fichero vacío/truncado o no-ELF, y devuelve tamaño, bits, máquina ELF y `sha256`. `require_artifact()` lanza `RuntimeError` con la orden de compilación exacta.
+- Un solo artefacto para todos los modos: `.build/hogp-local-pair`; el modo va en `--mode`. `xiaomi_pair_local.py`, `xiaomi_pair_keys.py` y `xiaomi_pair_power.py` usan `agent_path(DIR)`. El ensayo ATT antiguo conserva `.build/hogp-att-host-trial` y `.build/XiaomiPairPrompt`.
+- La verificación ocurre **antes de cualquier acceso ADB o SSH**: `require_artifact()` es lo primero en `main()` de los lanzadores y lo primero dentro de `preflight()`, que ahora acepta la ruta exacta del artefacto que se va a copiar. Se imprime `ARTIFACT_OK path=… bytes=… bits=… machine=… sha256=…` (16 hex) para trazabilidad.
+- El prompt local solo se exige en el ensayo ATT (`preflight(prompt=True)`), no en los caminos de teclas o Power, que no lo usan.
+- README corregido: se elimina el inexistente `--mode power-trial`; el camino real es `.build/hogp-local-pair --mode pair-power` (o el lanzador `xiaomi_pair_power.py`), y se documenta el binario opcional `.build/hogp-att-host-trial` y la verificación previa del artefacto.
+
+**Verificación ejecutada:** `python3 -m unittest test_artifact_check test_xiaomi_pair_power` → 19 tests, `OK` (11 nuevos de artefacto/contrato y 8 de resultado). `python3 -m py_compile` de los cinco lanzadores y los dos módulos puros → OK. `go test -race` de la suite portable en macOS → `ok`. `GOOS=linux GOARCH=arm64 go vet ./...` → limpio; binario de tests ejecutado en Linux arm64 real → `PASS`. Sobre el artefacto real recién compilado: `ARTIFACT_OK … bytes=5343118 bits=64 machine=183 sha256=d17a7541…` (ELF aarch64; `machine=183`). Los tests de contrato leen el código fuente de los lanzadores y fallan si vuelve a aparecer `DIR / 'pi-pair…'`, `DIR / 'hogp…'` o si `require_artifact` deja de ejecutarse antes de `preflight`/ADB.
+
+**Límites:** sin ensayo físico, sin emparejamiento y sin envío de Power. La verificación cubre el contrato del fichero y el orden de las llamadas, no que un binario concreto funcione contra el proyector.

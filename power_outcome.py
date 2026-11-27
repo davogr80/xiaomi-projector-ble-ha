@@ -15,5 +15,3 @@ def classify_attempt(lines, exit_code):
 
 def can_confirm_power_off(disconnect_seen, pressed_at):
     return bool(disconnect_seen and pressed_at is not None)
-
-

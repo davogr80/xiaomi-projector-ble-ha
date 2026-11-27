@@ -7,7 +7,10 @@ import subprocess as sp
 import sys
 import time
 
+from artifact_check import agent_path, artifact_line, require_artifact
+
 DIR = Path(__file__).resolve().parent
+BINARY = agent_path(DIR)
 KEY = DIR.parent.parent / 'haos-ssh-test.AzWHAy'
 HOST = os.environ['PI_LAN_HOST']
 PEER = os.environ['XIAOMI_BLE_PEER'].upper()
@@ -69,7 +72,9 @@ def valid(data):
     return re.fullmatch(rb'[0-9]{6}', data) is not None
 
 
-def preflight():
+def preflight(artifact=None):
+    details = require_artifact(BINARY if artifact is None else artifact)
+    say(artifact_line(details))
     for f in ('haos-test', 'haos-test.pub', 'known_hosts'):
         if not (KEY / f).is_file():
             raise RuntimeError('Falta el acceso temporal preparado.')
@@ -81,8 +86,6 @@ def preflight():
         raise RuntimeError('Estado inicial de Bluetooth inesperado.')
     if port_open():
         raise RuntimeError('El puerto temporal ya está abierto; no se reutiliza.')
-    if not (DIR / 'hogp-local-pair').is_file() or False:
-        raise RuntimeError('Falta compilar el agente o la ventana local.')
     say('PREFLIGHT_OK (Xiaomi, adaptador propio, SSH temporal cerrado)')
 
 
@@ -132,7 +135,7 @@ def main():
             time.sleep(0.5)
         else:
             raise RuntimeError('SSH temporal no abrió.')
-        result = run([*TEMP, REMOTE], timeout=14, check=True, input=(DIR / 'hogp-local-pair').read_bytes())
+        result = run([*TEMP, REMOTE], timeout=14, check=True, input=BINARY.read_bytes())
         remote_file = result.stdout.decode('ascii').strip()
         if not re.fullmatch(r'/tmp/xiaomi-local-pair\.[a-zA-Z0-9]{6}', remote_file):
             remote_file = ''
