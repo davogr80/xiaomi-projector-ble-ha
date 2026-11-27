@@ -182,3 +182,80 @@ Contrato corregido:
 **Verificación ejecutada:** `python3 -m unittest test_artifact_check test_xiaomi_pair_power` → 19 tests, `OK` (11 nuevos de artefacto/contrato y 8 de resultado). `python3 -m py_compile` de los cinco lanzadores y los dos módulos puros → OK. `go test -race` de la suite portable en macOS → `ok`. `GOOS=linux GOARCH=arm64 go vet ./...` → limpio; binario de tests ejecutado en Linux arm64 real → `PASS`. Sobre el artefacto real recién compilado: `ARTIFACT_OK … bytes=5343118 bits=64 machine=183 sha256=d17a7541…` (ELF aarch64; `machine=183`). Los tests de contrato leen el código fuente de los lanzadores y fallan si vuelve a aparecer `DIR / 'pi-pair…'`, `DIR / 'hogp…'` o si `require_artifact` deja de ejecutarse antes de `preflight`/ADB.
 
 **Límites:** sin ensayo físico, sin emparejamiento y sin envío de Power. La verificación cubre el contrato del fichero y el orden de las llamadas, no que un binario concreto funcione contra el proyector.
+
+
+## Daemon HOGP persistente — prototipo offline (rama `feat/hogpd-persistente`)
+
+Base `d56b6fd0c2cb36439e90f79bf8c570dedbd0daab` (`fix/p0-robustez`), rama nueva
+sin reescribir historia. Rollback intacto: tag `pre-fix-20261127-f5f571f`
+(`f5f571f39bbefe5390f5b78379edae2b6fc9fbaf`). Sin push, sin instalación, sin
+SSH/ADB, sin dispositivos, sin leer claves ni tocar el mando original.
+
+**Implementado** en Go (mismo binario, `--mode daemon` e `--mode inspect`):
+
+- `--mode daemon` exige `Device1.Bonded` antes de registrar nada; sin vínculo
+  imprime `HOGPD_BOND_REQUIRED` y sale con código 3 sin anunciar. Nunca registra
+  agente, nunca pone `Pairable`, nunca llama a `remove` ni desconecta.
+- Registra HID `0x1812` + DIS `0x180a` una sola vez y no lo desregistra hasta
+  la parada ordenada (SIGINT/SIGTERM). Anuncio MGMT instancia 1, conectable,
+  `Timeout=0` con el bit 13 de flags activado; se retira al conectar y se
+  reinstala al desconectar o tras un reinicio del controlador.
+- API loopback `127.0.0.1:8765`: `GET /state` y `POST /key` con lista blanca
+  (`right,left,down,up,select,volume_up,volume_down,menu`); `power` → 403; sin
+  vínculo/suscripción → 409; generación cambiada → 503; sin encolado.
+- `--mode inspect`: solo lectura de BlueZ (Appearance, Class, UUIDs, Modalias,
+  estado) para el diagnóstico del icono; no anuncia ni registra GATT.
+- `--hogp-extra` añade `2A4C`/`2A4E` (opt-in, no probado en físico).
+
+**Claims del informe contrastados con fuente:**
+
+- El temporizador de 30 s de `src/shared/att.c` existe, pero la causalidad del
+  cierre observado sigue sin probar (también hay supervisión del kernel y
+  `reason=0x08`/`0x13`). No se afirma como causa.
+- HOGP 1.0 §3.3.2: para *Report Host*, HID Control Point es C.1 (solo con
+  suspend) y Protocol Mode es O; la tabla del HID Service sí las marca M/C.4.
+  Faltan en el perfil verificado, pero no está demostrado que causen el fallo.
+- Orden de handles: godbus v5.2.0 codifica mapas con `MapKeys()` (orden no
+  especificado) y BlueZ registra en el orden de llegada de la respuesta
+  (`gdbus/client.c` → `gatt-database.c`). La relación con la caché de Android es
+  hipótesis; el daemon registra `HOGPD_LAYOUT fingerprint=…` y compara arranques
+  con `--layout-file`, sin prometer estabilidad.
+- CCC: BlueZ solo persiste el de *Service Changed*; el resto vive en el estado
+  ATT de la conexión. Que Android lo reescriba al reconectar está por medir.
+- **Corrección:** el anuncio anterior rellenaba el campo Timeout pero no ponía
+  el bit 13 de flags, así que el kernel lo ignoraba (valor por defecto: sin
+  caducidad). No hay evidencia de caducidad automática; sí de retirada explícita
+  y de invalidación al apagar el controlador.
+
+**Icono del mando (observación de David):** el Xiaomi muestra icono para el
+mando original y no para la Pi. No se ha cambiado la apariencia. Hipótesis
+separadas y no concluyentes: Appearance GAP `0x2A01` (el AD verificado no lleva
+`0x19`; BlueZ deriva `0x2A01` de la clase del adaptador), Class of Device,
+UUIDs anunciados, desajuste del Report Map (ID `0xF1` sin característica) y
+VID/PID vistos a cero por Android pese al PnP correcto. Datos a comparar sin
+modificar nada en `docs/daemon.md` §6; `--mode inspect` cubre el lado BlueZ.
+
+**Verificación offline ejecutada:**
+
+```sh
+go test -race -count=1 gatt_layout.go advertising.go daemon_state.go \
+  daemon_keys.go daemon_api.go gatt_layout_test.go advertising_test.go \
+  daemon_state_test.go daemon_api_test.go        # 22 tests, PASS
+go test -race arrow_gate.go arrow_gate_test.go link_metadata.go link_metadata_test.go   # ok
+GOOS=linux GOARCH=arm64 go vet ./...                                        # limpio
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o hogpd-arm64 .   # OK
+GOOS=linux GOARCH=arm64 go test -c -o daemon-tests-arm64 <ficheros>         # ELF aarch64
+python3 -m unittest test_artifact_check test_xiaomi_pair_power              # 19 tests OK
+gofmt -l . ; git diff --check                                               # sin salida
+```
+
+Artefacto: `hogpd-arm64`, 10 996 523 bytes, ELF64 aarch64, SHA-256
+`fa066b84ee6275c1510e66f4b4d811d9364bd8733acea9343ef4bc573161840b`,
+compilado con `-buildvcs=false` desde el árbol de esta rama (ver `git log -1`).
+`--mode inspect` requiere D-Bus; `--mode daemon` requiere además HCI del host.
+Los permisos/root en HAOS y la persistencia de systemd siguen sin verificar.
+
+**Límites:** sin ensayo físico, sin anuncio real, sin pairing, sin Power. No se
+ha demostrado reconexión sin PIN, suscripción tras reconexión ni que el icono
+sea solo UI. El primer hito físico sigue siendo una flecha con el vínculo
+existente; el plan reversible está en `docs/daemon.md` §7.

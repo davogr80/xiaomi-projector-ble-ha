@@ -33,16 +33,20 @@ func (v val) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) { return v
 func (v val) StartNotify() *dbus.Error                                { return nil }
 func (v val) StopNotify() *dbus.Error                                 { return nil }
 func main() {
-	mode := flag.String("mode", "pair", "pair, arrow, observe o pair-power")
+	mode := flag.String("mode", "pair", "pair, arrow, observe o pair-power, keys, pair-keys, daemon, inspect")
 	checkConfig := flag.Bool("check-config", false, "validar parámetros sin tocar BlueZ")
 	checkHost := flag.Bool("check-host", false, "sondear acceso HCI MGMT en el host sin enviar comandos")
 	checkBlueZ := flag.Bool("check-bluez", false, "consultar solo el estado del Xiaomi en BlueZ")
+	apiAddr := flag.String("api", "127.0.0.1:8765", "dirección loopback de la API del modo daemon")
+	hogpExtra := flag.Bool("hogp-extra", false, "añadir HID Control Point (2A4C) y Protocol Mode (2A4E), no probados en físico")
+	layoutFile := flag.String("layout-file", "", "registrar y comparar la huella de handles GATT entre arranques")
 	flag.Parse()
 	// Deja que el adaptador termine transiciones previas (p. ej. parada de
 	// publicidad de un ensayo anterior) antes de tocar el controlador.
 	time.Sleep(2 * time.Second)
-	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe" && *mode != "pair-power" && *mode != "keys" && *mode != "pair-keys") {
-		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe, pair-power, keys o pair-keys")
+	valid := map[string]bool{"pair": true, "arrow": true, "observe": true, "pair-power": true, "keys": true, "pair-keys": true, "daemon": true, "inspect": true}
+	if flag.NArg() != 0 || !valid[*mode] {
+		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe, pair-power, keys, pair-keys, daemon o inspect")
 		os.Exit(2)
 	}
 	address := os.Getenv("XIAOMI_BLE_PEER")
@@ -53,6 +57,10 @@ func main() {
 	}
 	if *checkConfig {
 		fmt.Println("PAIR_CONFIG_OK")
+		return
+	}
+	if *mode == "inspect" {
+		runInspect(peer)
 		return
 	}
 	if !*checkBlueZ || *checkHost {
@@ -87,6 +95,10 @@ func main() {
 			return
 		}
 		fmt.Printf("BLUEZ_READ_OK Paired=%v Bonded=%v Connected=%v\n", d["Paired"].Value(), d["Bonded"].Value(), d["Connected"].Value())
+		return
+	}
+	if *mode == "daemon" {
+		runDaemon(c, peer, address, daemonOptions{APIAddr: *apiAddr, ExtraGATT: *hogpExtra, LayoutFile: *layoutFile})
 		return
 	}
 	if *mode == "observe" || *mode == "pair-power" || *mode == "keys" || *mode == "pair-keys" {
@@ -413,6 +425,10 @@ func parsePasskey(s string) (uint64, error) {
 type arrowReport struct {
 	sender     dbus.Sender
 	subscribed atomic.Bool
+	// onStart/onStop are optional hooks for the persistent daemon. They let it
+	// stamp the link generation at the moment BlueZ accepts the subscription.
+	onStart func()
+	onStop  func()
 }
 
 func (*arrowReport) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) {
@@ -423,6 +439,9 @@ func (r *arrowReport) StartNotify(sender dbus.Sender) *dbus.Error {
 		return dbus.NewError("org.bluez.Error.NotAuthorized", nil)
 	}
 	r.subscribed.Store(true)
+	if r.onStart != nil {
+		r.onStart()
+	}
 	fmt.Println("HOGP_SUBSCRIBED")
 	return nil
 }
@@ -431,6 +450,9 @@ func (r *arrowReport) StopNotify(sender dbus.Sender) *dbus.Error {
 		return dbus.NewError("org.bluez.Error.NotAuthorized", nil)
 	}
 	r.subscribed.Store(false)
+	if r.onStop != nil {
+		r.onStop()
+	}
 	return nil
 }
 func bluezObjects(c *dbus.Conn) (map[dbus.ObjectPath]map[string]map[string]dbus.Variant, error) {

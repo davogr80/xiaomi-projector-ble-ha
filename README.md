@@ -10,13 +10,15 @@ Go 1.26.4, macOS con herramientas Swift y Python 3.9+, Pi ARM64 con BlueZ recien
 
 ```sh
 mkdir -p .build
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o .build/hogp-local-pair .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o .build/hogp-local-pair .
 swiftc mac/XiaomiPairPrompt.swift -o .build/XiaomiPairPrompt
 # Opcional, solo para el ensayo ATT antiguo (xiaomi_att_host_trial.py):
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o .build/hogp-att-host-trial .
 ```
 
-Todos los modos (`pair`, `observe`, `arrow`, `pair-power`, `keys`, `pair-keys`) salen del **mismo** `.build/hogp-local-pair`; el modo se elige con `--mode`. Antes de cualquier acceso ADB o SSH, cada lanzador verifica que el artefacto exacto que va a copiar existe en `.build/`, no está vacío y es un ELF Linux real, e imprime su tamaño y `sha256` (`ARTIFACT_OK ...`). Un binario antiguo con otro nombre en la raíz del repo ya no se acepta.
+Todos los modos (`pair`, `observe`, `arrow`, `pair-power`, `keys`, `pair-keys`, `daemon`, `inspect`) salen del **mismo** `.build/hogp-local-pair`; el modo se elige con `--mode`. Antes de cualquier acceso ADB o SSH, cada lanzador verifica que el artefacto exacto que va a copiar existe en `.build/`, no está vacío y es un ELF Linux real, e imprime su tamaño y `sha256` (`ARTIFACT_OK ...`). Un binario antiguo con otro nombre en la raíz del repo ya no se acepta.
+
+El modo **`daemon`** es un prototipo offline de mando HOGP persistente: reutiliza el vínculo, registra el GATT una vez, anuncia sin caducidad y expone una API loopback con `GET /state` y `POST /key` (sin Power). Si no hay vínculo, falla en cerrado y no empareja ni borra nada. `--mode inspect` es solo lectura. Diseño, límites, claims verificados y plan de despliegue reversible en [docs/daemon.md](docs/daemon.md). **No se ha probado contra el proyector.**
 
 | Variable | Uso |
 |---|---|
