@@ -670,6 +670,7 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 		usage byte
 	}{
 		{"RIGHT", 0x4f}, {"LEFT", 0x50}, {"DOWN", 0x51}, {"UP", 0x52}, {"SELECT", 0x28},
+		{"VOL_UP", 0x80}, {"VOL_DOWN", 0x81},
 	} {
 		if err := keyboardReport(k.usage, emit, wait); err != nil {
 			fmt.Println("KEY_EMIT_ERROR", k.name)

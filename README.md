@@ -74,3 +74,5 @@ Detalle completo, con cronología y los ensayos fallidos previos, en la nota de 
 ## Botones verificados: flechas y Aceptar recibidos por Android
 
 Repitiendo el mismo patrón de alta (`xiaomi_pair_keys.py`, modo `pair-keys`) y enviando, tras `HOGP_SUBSCRIBED`, derecha/izquierda/abajo/arriba/aceptar en vez de Power, `getevent -lt` en Android capturó las diez transiciones exactas (`KEY_RIGHT`, `KEY_LEFT`, `KEY_DOWN`, `KEY_UP`, `KEY_ENTER`, cada una `DOWN`/`UP`) en el orden enviado. ADB solo observó. **Sin repetir el alta completa (sin pedir PIN de nuevo), Android no llega a suscribirse** al reconectar solo; forzar «Añadir mando» sobre un vínculo ya existente provoca un bucle de conectar/desconectar en vez de ayudar. Detalle en [docs/field-notes.md](docs/field-notes.md).
+
+**Volumen** también verificado (`0x80`/`0x81`, mismo canal). **Home/Menú** se intentaron con un segundo canal GATT (página Consumer); provocó un bucle de conectar/desconectar durante el emparejamiento y se revirtió — no publicado en este repo. Detalle en [docs/field-notes.md](docs/field-notes.md).
