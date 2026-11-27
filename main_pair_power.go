@@ -142,7 +142,7 @@ func main() {
 		panic(e)
 	}
 	defer b.Call("org.bluez.GattManager1.UnregisterApplication", 0, root)
-	if *mode != "pair-power" && *mode != "keys" {
+	if *mode != "keys" {
 		ap := dbus.ObjectPath("/pairing_trial_agent")
 		if e = c.Export(&pairAgent{peer: peer}, ap, "org.bluez.Agent1"); e != nil {
 			panic(e)
@@ -514,7 +514,11 @@ func runPowerProbe(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *ar
 		return
 	}
 	fmt.Println("POWER_PROBE_SUBSCRIBED")
-	time.Sleep(5 * time.Second)
+	time.Sleep(1500 * time.Millisecond)
+	if obs == nil || !obs.tracked {
+		fmt.Println("POWER_LINK_DROPPED_BEFORE_SEND")
+		return
+	}
 	err := keyboardReport(0x66, func(v []byte) error {
 		return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
 	}, func() { time.Sleep(125 * time.Millisecond) })
@@ -677,6 +681,8 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 		// sujeción) para Menú, que corresponde a HID 0x65 ("Keyboard
 		// Application"), no a 0x76 ("Keyboard Menu", que mapea a KEY_PROPS).
 		{"MENU_LONG", 0x65, longPress},
+		// HID 0x29 ("Keyboard Escape"), candidato habitual a BACK en Android.
+		{"BACK", 0x29, wait},
 	} {
 		if err := keyboardReport(k.usage, emit, k.wait); err != nil {
 			fmt.Println("KEY_EMIT_ERROR", k.name)
