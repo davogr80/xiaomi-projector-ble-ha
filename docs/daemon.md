@@ -265,6 +265,66 @@ Tampoco se recupera automáticamente una muerte del monitor HCI
 (`monitor_down`). Ambas cosas se documentan como límite conocido, no como
 funcionalidad de esta fase.
 
+### 7.3 Bucle SMP del 2026-11-27 (evidencia Android + HCI)
+
+- HCI del host: por cada conexión, `LE Connection Complete 0x00` → `SMP Pairing
+  Request` io_capability 0x04 (KeyboardDisplay), auth 0x05 (Bonding|MITM) →
+  `SMP Pairing Failed 0x05` (Pairing Not Supported) → `Disconnect 0x13`. 98
+  pares en ~20 min, mismo handle 0x0040.
+- Lado Android (ADB de solo lectura vía la integración `androidtv`, sin UI):
+  - `BondStateMachine`: `createBond ... AA:BB:CC:DD:EE:02` (dirección pública
+    con OUI Raspberry Pi, nombre cacheado «小米蓝牙语音遥控器») y en el mismo
+    instante `10 (BOND_NONE) → 11 (BOND_BONDING) → 10`. Repetido en cada intento.
+  - `grep -c 'NewState: 12'` = **0** en todo el buffer retenido (23:09–23:17):
+    Android nunca llegó a `BOND_BONDED` en esa ventana.
+  - Quien llama `createBond` es `BleRemoteControllerService` del proyector, no
+    los ajustes del sistema.
+  - `HidService mInputDevices: AA:BB:CC:DD:EE:02 : 0` es una entrada HID
+    desconocida, **no** prueba de vínculo: la lectura de 7.2 («Android no borró
+    el alta») queda corregida por esta evidencia.
+- Conclusión: vínculo **asimétrico**. Pi `Bonded=yes`, Android `BOND_NONE`. Sin
+  agente, BlueZ contesta `Pairing Failed 0x05`; Android aborta a `BOND_NONE` y
+  desconecta 0x13; el anuncio lo reintenta → bucle infinito.
+- Lo que **no** es la causa (comprobado): la identidad BLE del Pi es estable
+  (misma dirección pública en todos los `createBond`), así que no hay que fijar
+  AddressType ni RPA; el monitor HCI tampoco pierde el peer (CONNECTED y
+  DISCONNECTED son del mismo handle 0x0040). El `blocked=link_not_tracked` del
+  `/state` es informativo y posterior al fallo SMP, no su causa.
+
+Corrección aplicada (sin agente permanente):
+
+- `commissionCheck` ya no cierra la ventana con un bond preexistente:
+  `bondedAtStart` se lee al abrir y solo la cierran un passkey **y** un bond
+  creado en esa misma ventana (`commissionOutcome`). En el caso asimétrico real
+  (Pi ya `Bonded=yes`) la ventana sigue abierta hasta su plazo, que es lo que
+  interesa: el agente sigue disponible para que Android complete el alta. Antes
+  cerraba 8 ms después del passkey (`20 HOGPD_COMMISSION_END` tras `12
+  HOGPD_PASSKEY_SUBMITTED` en el alta de 22:44).
+- `RequestPasskey` limita la espera al tiempo restante de la ventana (máximo
+  60 s) y rechaza si ya expiró; `Cancel` libera la espera pendiente en vez de
+  dejar el agente bloqueado y un PIN obsoleto en la FIFO.
+
+Recommissioning recomendado (una vez, cierre automático, sin agente después):
+
+```sh
+# parar la unidad transitoria anterior y arrancar con ventana corta
+systemd-run --unit=hogpd-test --collect ... \
+  hogp-local-pair --mode daemon --api 127.0.0.1:8765 \
+  --commission --commission-window=3m --passkey-fifo /run/hogpd-passkey.fifo
+# en la TV: menú de emparejamiento; el código de 6 dígitos va a la FIFO
+# al cerrarse la ventana (bonded o plazo) no queda ningún agente registrado
+```
+
+Criterio de vínculo sano: `BondStateMachine` con `NewState: 12` (BOND_BONDED),
+`/state` con `bonded=true` y `keys_accepted` sin cambios, y ninguna nueva
+`SMP Pairing Request` en HCI después de cerrar la ventana.
+
+Límite conocido (no implementado): si Android vuelve a borrar el vínculo, el
+daemon vuelve al bucle 0x05 hasta que se abra otra ventana. Es el
+comportamiento de seguridad correcto, pero el anuncio perpetuo con
+`Bonded=yes` en el Pi cuesta batería y logs; frenarlo tras N intentos SMP
+fallidos queda como propuesta, no como código.
+
 ## 8. Integración HA: fase separada
 
 No está lista ni demostrada. La API escucha en loopback **del host**; el
@@ -297,3 +357,18 @@ hardware separadas:
   Android conservado; reconexión autónoma **no demostrada**. El fingerprint
   `e3b0c44298fc1c14` es el hash de entrada vacía: **no prueba** estabilidad de
   layout.
+
+### 9.1 Verificación 2026-11-27 (noche, corrección del bucle SMP)
+
+- `gofmt -l .`: limpio.
+- `GOOS=linux GOARCH=arm64 go vet ./...`: limpio.
+- `GOOS=linux GOARCH=arm64 go test -c -o /tmp/daemon-tests-arm64 .`: compila.
+- Suite portable en macOS con `-race` (11 fuentes + 7 ficheros de prueba,
+  incluida `daemon_commission_test.go`): `ok`, 2.17 s. Cubre los casos nuevos:
+  bond preexistente no cierra la ventana, bond de esta ventana sí, espera de
+  passkey acotada por el plazo, ventana caducada rechazada y `Cancel`.
+- `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false`:
+  OK; ELF64 aarch64, 11 012 778 bytes, SHA-256
+  `afa059c12e5dc3c61fa5b79174c72cac53236531c9d7787058129db25843637d`.
+- No se ejecutó nada contra hardware en esta ronda: el ADB se usó solo para
+  lectura (`dumpsys`, `logcat`) y el daemon no se relanzó.

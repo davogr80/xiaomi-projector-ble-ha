@@ -55,6 +55,13 @@ type daemon struct {
 	passkeyFIFO     string
 	pairSeen        bool
 	pairableChanged bool
+	// bondedAtStart is the peer's bond state when the window opened. A bond
+	// that already existed is NOT evidence that this pairing attempt finished,
+	// so commissionCheck only closes on a bond this window actually created.
+	bondedAtStart bool
+	// passkeyPending is the live wait inside RequestPasskey; Cancel closes it
+	// so a cancelled pairing never keeps the agent waiting the full timeout.
+	passkeyPending chan struct{}
 
 	lastKey      string
 	lastKeyAt    time.Time

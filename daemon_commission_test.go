@@ -89,3 +89,91 @@ func TestStartCommissionRefusesExistingFIFO(t *testing.T) {
 		t.Fatal("pre-existing FIFO path must be refused")
 	}
 }
+
+// A bond that already existed when the window opened is not evidence that this
+// pairing attempt finished: closing there unregisters the agent while the peer
+// may still be mid-pairing (the 2026-11-27 asymmetric bond).
+func TestCommissionOutcomeRequiresBondFromThisWindow(t *testing.T) {
+	until := time.Now().Add(time.Minute)
+	cases := []struct {
+		name                     string
+		active, pairSeen, bonded bool
+		bondedAtStart            bool
+		want                     string
+	}{
+		{"pre-existing bond after passkey stays open", true, true, true, true, ""},
+		{"bond created in this window closes", true, true, true, false, "bonded"},
+		{"no passkey never closes on a bond", true, false, true, false, ""},
+		{"inactive window", false, true, true, false, ""},
+	}
+	for _, c := range cases {
+		if got := commissionOutcome(c.active, c.pairSeen, c.bonded, c.bondedAtStart, until, time.Now()); got != c.want {
+			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
+		}
+	}
+	if got := commissionOutcome(true, true, true, true, time.Now().Add(-time.Second), time.Now()); got != "timeout" {
+		t.Fatalf("deadline must still close the window, got %q", got)
+	}
+}
+
+// BlueZ blocks the pairing on RequestPasskey, so it must never wait past the
+// window that justified the agent.
+func TestRequestPasskeyHonoursWindowDeadline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pin")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{passkeyFIFO: path, commissionUntil: time.Now().Add(200 * time.Millisecond)}
+	a := &commissionAgent{d: d, peer: dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")}
+	start := time.Now()
+	if _, err := a.RequestPasskey(a.peer); err == nil {
+		t.Fatal("empty FIFO must fail")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("passkey wait %v outlived the window", elapsed)
+	}
+}
+
+func TestRequestPasskeyRefusesExpiredWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pin")
+	if err := os.WriteFile(path, []byte("123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{passkeyFIFO: path, commissionUntil: time.Now().Add(-time.Second)}
+	a := &commissionAgent{d: d, peer: dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")}
+	if _, err := a.RequestPasskey(a.peer); err == nil {
+		t.Fatal("expired window must reject the passkey request")
+	}
+}
+
+// Cancel must release the blocked RequestPasskey instead of leaving it to read
+// a stale code from the FIFO on a later attempt.
+func TestCancelAbortsPendingPasskey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pin")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{passkeyFIFO: path, commissionUntil: time.Now().Add(time.Minute)}
+	a := &commissionAgent{d: d, peer: dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")}
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.RequestPasskey(a.peer)
+		done <- err
+	}()
+	time.Sleep(150 * time.Millisecond)
+	a.Cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("cancelled passkey wait must fail")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Cancel did not release the pending passkey wait")
+	}
+	d.mu.Lock()
+	pending := d.passkeyPending
+	d.mu.Unlock()
+	if pending != nil {
+		t.Fatal("pending passkey wait must be cleared")
+	}
+}

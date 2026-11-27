@@ -28,6 +28,7 @@ func (a *commissionAgent) Release() *dbus.Error { return nil }
 
 func (a *commissionAgent) Cancel() *dbus.Error {
 	fmt.Println("HOGPD_COMMISSION_CANCELLED")
+	a.d.cancelPendingPasskey()
 	return nil
 }
 
@@ -71,8 +72,17 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	if p != a.peer {
 		return 0, rejected()
 	}
-	fmt.Println("HOGPD_PASSKEY_REQUIRED timeout_seconds=60")
-	n, err := readPasskeyFIFO(a.d.passkeyFIFO, 60*time.Second)
+	wait := a.d.passkeyWait()
+	if wait <= 0 {
+		// The window is gone: never hold the D-Bus call past its deadline.
+		fmt.Println("HOGPD_PASSKEY_NOT_SUBMITTED window_expired=true")
+		return 0, rejected()
+	}
+	fmt.Printf("HOGPD_PASSKEY_REQUIRED timeout_seconds=%d\n", int(wait/time.Second))
+	cancel := a.d.beginPasskeyWait()
+	fifo := a.d.passkeyPath()
+	n, err := readPasskeyFIFOCancel(fifo, wait, cancel)
+	a.d.endPasskeyWait(cancel)
 	if err != nil {
 		fmt.Println("HOGPD_PASSKEY_NOT_SUBMITTED")
 		return 0, rejected()
@@ -80,6 +90,58 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	a.d.notePasskey()
 	fmt.Println("HOGPD_PASSKEY_SUBMITTED")
 	return n, nil
+}
+
+// passkeyWait is the time left for this window, capped at one minute. BlueZ
+// blocks the pairing on this call, so it must never outlive the window.
+func (d *daemon) passkeyWait() time.Duration {
+	d.mu.Lock()
+	until := d.commissionUntil
+	d.mu.Unlock()
+	wait := 60 * time.Second
+	if !until.IsZero() {
+		left := time.Until(until)
+		if left < wait {
+			wait = left
+		}
+	}
+	return wait
+}
+
+// beginPasskeyWait registers the live wait so Cancel can abort it.
+func (d *daemon) beginPasskeyWait() chan struct{} {
+	ch := make(chan struct{})
+	d.mu.Lock()
+	d.passkeyPending = ch
+	d.mu.Unlock()
+	return ch
+}
+
+func (d *daemon) endPasskeyWait(ch chan struct{}) {
+	d.mu.Lock()
+	if d.passkeyPending == ch {
+		d.passkeyPending = nil
+	}
+	d.mu.Unlock()
+}
+
+// cancelPendingPasskey releases a waiting RequestPasskey. BlueZ calls Cancel
+// when the peer aborts the pairing; without this the FIFO read would keep the
+// agent busy (and a stale passkey could land in a later attempt).
+func (d *daemon) cancelPendingPasskey() {
+	d.mu.Lock()
+	ch := d.passkeyPending
+	d.passkeyPending = nil
+	d.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (d *daemon) passkeyPath() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.passkeyFIFO
 }
 
 // parsePasskeyDigits accepts exactly six ASCII digits. It deliberately does
@@ -101,6 +163,12 @@ func parsePasskeyDigits(s string) (uint64, error) {
 // readPasskeyFIFO reads one six-digit passkey from a FIFO without blocking the
 // whole process. It accepts a regular file too, which keeps it testable.
 func readPasskeyFIFO(path string, timeout time.Duration) (uint32, error) {
+	return readPasskeyFIFOCancel(path, timeout, nil)
+}
+
+// readPasskeyFIFOCancel is readPasskeyFIFO that also gives up as soon as the
+// pairing is cancelled, so a Cancel never leaves a stale passkey wait behind.
+func readPasskeyFIFOCancel(path string, timeout time.Duration, cancel <-chan struct{}) (uint32, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, err
@@ -109,6 +177,13 @@ func readPasskeyFIFO(path string, timeout time.Duration) (uint32, error) {
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 32)
 	for time.Now().Before(deadline) {
+		if cancel != nil {
+			select {
+			case <-cancel:
+				return 0, fmt.Errorf("passkey wait cancelled")
+			default:
+			}
+		}
 		n, rerr := unix.Read(fd, buf)
 		if n > 0 {
 			s := string(buf[:n])
@@ -145,11 +220,14 @@ func (d *daemon) startCommission(until time.Time, fifo string) error {
 	if err := unix.Mkfifo(fifo, 0o600); err != nil {
 		return fmt.Errorf("mkfifo: %w", err)
 	}
+	atStart := d.currentBonded()
 	d.mu.Lock()
 	d.commissioning = true
 	d.commissionUntil = until
 	d.passkeyFIFO = fifo
 	d.pairSeen = false
+	d.bondedAtStart = atStart
+	d.passkeyPending = nil
 	d.mu.Unlock()
 
 	agent := &commissionAgent{d: d, peer: d.peer}
@@ -205,23 +283,56 @@ func (d *daemon) notePasskey() {
 	d.mu.Unlock()
 }
 
-// commissionCheck ends the window on the first confirmed bond after a passkey,
-// or on deadline. The daemon keeps running either way.
+// currentBonded reads the bond state before the window opens. An unreadable
+// state falls back to the cached view instead of inventing a bond, and an
+// unreadable BlueZ is never treated as "no prior bond" for security purposes
+// past this point: commissionCheck still needs BlueZ to report bonded.
+func (d *daemon) currentBonded() bool {
+	if d.facts == nil && d.c == nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.bonded
+	}
+	if b, _, _, err := d.peerFacts(); err == nil {
+		return b
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.bonded
+}
+
+// commissionOutcome decides whether the window ends and why. A bond that was
+// already present when the window opened is not evidence that this attempt
+// succeeded: the peer can still hold no key (the real 2026-11-27 asymmetry),
+// so the window stays open until its deadline rather than closing on a stale
+// bond while Android is mid-pairing.
+func commissionOutcome(active, pairSeen, bonded, bondedAtStart bool, until, now time.Time) string {
+	if !active {
+		return ""
+	}
+	if pairSeen && bonded && !bondedAtStart {
+		return "bonded"
+	}
+	if !now.Before(until) {
+		return "timeout"
+	}
+	return ""
+}
+
+// commissionCheck ends the window on a bond this window established after a
+// passkey, or on deadline. The daemon keeps running either way.
 func (d *daemon) commissionCheck() {
 	d.mu.Lock()
 	active := d.commissioning
 	until := d.commissionUntil
 	pairSeen := d.pairSeen
 	bonded := d.bonded
+	bondedAtStart := d.bondedAtStart
 	d.mu.Unlock()
-	if !active {
-		return
-	}
-	if pairSeen && bonded {
+	switch commissionOutcome(active, pairSeen, bonded, bondedAtStart, until, time.Now()) {
+	case "bonded":
 		d.finishCommission("bonded")
-		return
-	}
-	if time.Now().After(until) {
+	case "timeout":
 		d.finishCommission("timeout")
 	}
 }
@@ -240,6 +351,8 @@ func (d *daemon) finishCommission(reason string) {
 	fifo := d.passkeyFIFO
 	d.passkeyFIFO = ""
 	bonded := d.bonded
+	pending := d.passkeyPending
+	d.passkeyPending = nil
 	d.mu.Unlock()
 
 	am := d.c.Object("org.bluez", "/org/bluez")
@@ -251,6 +364,9 @@ func (d *daemon) finishCommission(reason string) {
 	}
 	if fifo != "" {
 		_ = os.Remove(fifo)
+	}
+	if pending != nil {
+		close(pending)
 	}
 	fmt.Printf("HOGPD_COMMISSION_END reason=%s bonded=%v\n", reason, bonded)
 }
