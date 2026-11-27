@@ -10,21 +10,37 @@ import subprocess
 BUILD = Path(__file__).resolve().parents[1] / '.build'
 REMOTE = '''set -eu
 p=$1
-shift
+peer=$2
+mode=$3
 trap 'rm -f -- "$p"' EXIT
+if ! XIAOMI_BLE_PEER=$peer "$p" --check-host; then
+    printf 'HOST_PREFLIGHT_FAILED\\n'
+    exit 2
+fi
 state=$(bluetoothctl show)
 printf '%s\\n' "$state" | grep -q 'Powered: yes'
 printf '%s\\n' "$state" | grep -q 'Pairable: no'
 printf '%s\\n' "$state" | grep -q 'ActiveInstances: 0x00 (0)'
-if bluetoothctl devices Paired | grep -Fqi "Device $1 "; then
+if [ "$mode" = pair ] && bluetoothctl devices Paired | grep -Fqi "Device $peer "; then
     printf 'ALREADY_PAIRED\\n'
     exit 0
 fi
 trap 'bluetoothctl pairable off >/dev/null; rm -f -- "$p"' EXIT
 bluetoothctl pairable on >/dev/null
-XIAOMI_BLE_PEER=$1 timeout -k 2s 90s "$p"
-bluetoothctl devices Paired | grep -Fqi "Device $1 "
-printf 'PI_PAIRED_PEER\\n'
+rc=0
+XIAOMI_BLE_PEER=$peer timeout -k 2s 125s "$p" --mode "$mode" || rc=$?
+bluetoothctl pairable off >/dev/null
+state=$(bluetoothctl show)
+printf '%s\\n' "$state" | grep -q 'Powered: yes'
+printf '%s\\n' "$state" | grep -q 'Pairable: no'
+printf '%s\\n' "$state" | grep -q 'ActiveInstances: 0x00 (0)'
+printf 'BLUEZ_BASELINE_OK\\n'
+if bluetoothctl devices Paired | grep -Fqi "Device $peer "; then
+    printf 'PI_PAIRED_PEER\\n'
+elif [ "$mode" = pair ] && [ "$rc" -eq 0 ]; then
+    rc=3
+fi
+exit "$rc"
 '''
 UPLOAD = '''set -eu
 p=$(mktemp /tmp/xiaomi-pair.XXXXXX)
@@ -51,6 +67,8 @@ def cmd_script(s, *args):
 def main():
     parser = argparse.ArgumentParser(description='Emparejamiento autorizado de una Pi con un Xiaomi por BLE')
     parser.add_argument('--check-config', action='store_true', help='valida parámetros y compilación; no conecta a la Pi')
+    parser.add_argument('--mode', choices=('pair', 'observe', 'arrow'), default='pair',
+                        help='alta sola, diagnóstico sin teclas o una flecha derecha BLE')
     args = parser.parse_args()
     peer = os.environ.get('XIAOMI_BLE_PEER', '').upper()
     target = os.environ.get('PI_SSH_TARGET', '')
@@ -72,7 +90,7 @@ def main():
         raise RuntimeError('Ruta temporal inesperada')
     p = None
     try:
-        p = subprocess.Popen([*ssh, cmd_script(REMOTE, path, peer)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p = subprocess.Popen([*ssh, cmd_script(REMOTE, path, peer, args.mode)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         for raw in p.stdout:
             line = raw.decode(errors='replace').strip()
             if line == 'LOCAL_PASSKEY_REQUIRED':
@@ -86,8 +104,16 @@ def main():
                     del pin
                 finally:
                     p.stdin.close()
-            elif line in {'PI_PAIRED_PEER', 'ALREADY_PAIRED', 'LOCAL_PASSKEY_SUBMITTED', 'LOCAL_PASSKEY_NOT_SUBMITTED', 'Anuncio y scan response aceptados', 'AGENT_READY KeyboardDisplay'}:
+            elif (line in {'PI_PAIRED_PEER', 'ALREADY_PAIRED', 'BLUEZ_BASELINE_OK', 'HOST_PREFLIGHT_FAILED', 'HOST_MGMT_OK',
+                           'LOCAL_PASSKEY_SUBMITTED', 'LOCAL_PASSKEY_NOT_SUBMITTED', 'Anuncio y scan response aceptados',
+                           'AGENT_READY KeyboardDisplay', 'HOGP_SUBSCRIBED', 'OBSERVE_ONLY_NO_INPUT',
+                           'HCI_MONITOR_READY (sin carga útil)', 'ARROW_SIGNAL_FAILED',
+                           'ARROW_SIGNAL_EMITTED (recepción Android sin verificar)',
+                           'ARROW_NOT_SENT: falta suscripción activa, vínculo o destinatario único'} or
+                  re.fullmatch(r'PNP_READ [0-9]+ peer=Xiaomi|LINK [0-9]+ (?:LOCAL_DISCONNECT_COMMAND|DISCONNECTED|CONNECTED) handle=0x[0-9a-f]{4}(?: reason=0x[0-9a-f]{2})?', line)):
                 print(line, flush=True)
+            elif line.startswith('ARROW_ABORTED:'):
+                print('ARROW_ABORTED: no se pudo comprobar BlueZ', flush=True)
         return p.wait(timeout=6)
     finally:
         if p is not None and p.poll() is None:

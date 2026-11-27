@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
@@ -12,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,24 +32,67 @@ func (v val) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) { return v
 func (v val) StartNotify() *dbus.Error                                { return nil }
 func (v val) StopNotify() *dbus.Error                                 { return nil }
 func main() {
-	peer, err := peerPath(os.Getenv("XIAOMI_BLE_PEER"))
+	mode := flag.String("mode", "pair", "pair, arrow u observe")
+	checkConfig := flag.Bool("check-config", false, "validar parámetros sin tocar BlueZ")
+	checkHost := flag.Bool("check-host", false, "sondear acceso HCI MGMT en el host sin enviar comandos")
+	checkBlueZ := flag.Bool("check-bluez", false, "consultar solo el estado del Xiaomi en BlueZ")
+	flag.Parse()
+	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe") {
+		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow u observe")
+		os.Exit(2)
+	}
+	address := os.Getenv("XIAOMI_BLE_PEER")
+	peer, err := peerPath(address)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "--check-config" {
+	if *checkConfig {
 		fmt.Println("PAIR_CONFIG_OK")
 		return
 	}
-	if len(os.Args) != 1 {
-		fmt.Fprintln(os.Stderr, "opción desconocida")
-		os.Exit(2)
+	if !*checkBlueZ || *checkHost {
+		if err := requireHost(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+	}
+	if *checkHost {
+		fd, err := managementSocket()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "HCI MGMT:", err)
+			os.Exit(2)
+		}
+		unix.Close(fd)
+		fmt.Println("HOST_MGMT_OK")
+		return
 	}
 	c, e := dbus.SystemBus()
 	if e != nil {
 		panic(e)
 	}
 	defer c.Close()
+	if *checkBlueZ {
+		all, err := bluezObjects(c)
+		if err != nil {
+			panic(err)
+		}
+		d := all[peer]["org.bluez.Device1"]
+		if d == nil {
+			fmt.Println("BLUEZ_PEER_UNKNOWN")
+			return
+		}
+		fmt.Printf("BLUEZ_READ_OK Paired=%v Bonded=%v Connected=%v\n", d["Paired"].Value(), d["Bonded"].Value(), d["Connected"].Value())
+		return
+	}
+	if *mode == "observe" {
+		mac, _ := net.ParseMAC(address)
+		stop, err := observeLink(mac)
+		if err != nil {
+			panic(err)
+		}
+		defer stop()
+	}
 	o := objects{}
 	root := dbus.ObjectPath("/hogp")
 	svc := root + "/hid"
@@ -67,7 +113,15 @@ func main() {
 	}
 	char(svc+"/map", "2a4b", val{5, 1, 9, 6, 161, 1, 133, 1, 5, 7, 25, 224, 41, 231, 21, 0, 37, 1, 117, 1, 149, 8, 129, 2, 149, 1, 117, 8, 129, 1, 149, 5, 117, 1, 5, 8, 25, 1, 41, 5, 145, 2, 149, 1, 117, 3, 145, 1, 149, 6, 117, 8, 21, 40, 37, 254, 5, 7, 25, 40, 41, 254, 129, 0, 5, 12, 9, 1, 161, 1, 133, 241, 21, 0, 37, 1, 117, 1, 149, 24, 9, 181, 9, 182, 9, 183, 9, 205, 9, 226, 9, 229, 9, 231, 9, 233, 9, 234, 10, 82, 1, 10, 83, 1, 10, 84, 1, 10, 85, 1, 10, 131, 1, 10, 138, 1, 10, 146, 1, 10, 148, 1, 10, 33, 2, 10, 35, 2, 10, 36, 2, 10, 37, 2, 10, 38, 2, 10, 39, 2, 10, 42, 2, 129, 2, 192, 192}, "read")
 	char(svc+"/info", "2a4a", val{0x11, 1, 0, 2}, "read")
-	char(ch, "2a4d", val{0}, "read", "notify")
+	var bluez string
+	if err := c.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, "org.bluez").Store(&bluez); err != nil {
+		panic(err)
+	}
+	report := &arrowReport{sender: dbus.Sender(bluez)}
+	add(ch, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": "2a4d", "Service": svc, "Flags": []string{"read", "notify"}})
+	if err := c.Export(report, ch, "org.bluez.GattCharacteristic1"); err != nil {
+		panic(err)
+	}
 	desc := ch + "/ref"
 	add(desc, "org.bluez.GattDescriptor1", map[string]interface{}{"UUID": "2908", "Characteristic": ch, "Flags": []string{"read"}})
 	c.Export(val{1, 1}, desc, "org.bluez.GattDescriptor1")
@@ -75,7 +129,9 @@ func main() {
 	pnp := dis + "/pnp"
 	add(dis, "org.bluez.GattService1", map[string]interface{}{"UUID": "180a", "Primary": true})
 	add(pnp, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": "2a50", "Service": dis, "Flags": []string{"read"}})
-	c.Export(val{2, 0x17, 0x27, 0xb8, 0x32, 0x16, 0x10}, pnp, "org.bluez.GattCharacteristic1")
+	if err := c.Export(pnpValue{peer: peer, trace: *mode == "observe"}, pnp, "org.bluez.GattCharacteristic1"); err != nil {
+		panic(err)
+	}
 	c.Export(o, root, "org.freedesktop.DBus.ObjectManager")
 	b := c.Object("org.bluez", "/org/bluez/hci0")
 	if e = b.Call("org.bluez.GattManager1.RegisterApplication", 0, root, map[string]dbus.Variant{}).Err; e != nil {
@@ -95,7 +151,21 @@ func main() {
 		panic(e)
 	}
 	fmt.Println("AGENT_READY KeyboardDisplay")
-	if e = advertise(); e != nil {
+	duration := 110 * time.Second
+	if *mode == "pair" {
+		duration = 80 * time.Second
+	}
+	if e = advertise(duration, func() {
+		switch *mode {
+		case "arrow":
+			runArrowWindow(c, ch, peer, report, duration)
+		case "observe":
+			fmt.Println("OBSERVE_ONLY_NO_INPUT")
+			time.Sleep(duration)
+		default:
+			time.Sleep(duration)
+		}
+	}); e != nil {
 		panic(e)
 	}
 }
@@ -144,15 +214,32 @@ func request(fd int, op uint16, body []byte) ([]byte, error) {
 	return nil, fmt.Errorf("MGMT op 0x%04x response timeout", op)
 }
 
-func advertise() error {
-	fd, e := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 1)
+func requireHost() error {
+	pid, err := os.ReadFile("/proc/1/comm")
+	if err != nil || strings.TrimSpace(string(pid)) != "systemd" {
+		return fmt.Errorf("HOST_REQUIRED: usar el host HAOS, no el complemento SSH")
+	}
+	return nil
+}
+
+func managementSocket() (int, error) {
+	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_RAW|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 1)
+	if err != nil {
+		return -1, err
+	}
+	if err = unix.Bind(fd, &unix.SockaddrHCI{Dev: 0xffff, Channel: 3}); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func advertise(duration time.Duration, run func()) error {
+	fd, e := managementSocket()
 	if e != nil {
 		return e
 	}
 	defer unix.Close(fd)
-	if e = unix.Bind(fd, &unix.SockaddrHCI{Dev: 0xffff, Channel: 3}); e != nil {
-		return e
-	}
 	f, e := request(fd, 0x003d, nil)
 	if e != nil {
 		return e
@@ -165,7 +252,7 @@ func advertise() error {
 	b := make([]byte, 18)
 	b[0] = 1
 	le.PutUint32(b[1:], 1|1<<14)
-	le.PutUint16(b[7:], 83)
+	le.PutUint16(b[7:], uint16(duration/time.Second)+3)
 	le.PutUint32(b[9:], 64)
 	le.PutUint32(b[13:], 64)
 	b[17] = 127
@@ -177,7 +264,7 @@ func advertise() error {
 		return e
 	}
 	fmt.Println("Anuncio y scan response aceptados")
-	time.Sleep(80 * time.Second)
+	run()
 	return nil
 }
 
@@ -295,4 +382,117 @@ func parsePasskey(s string) (uint64, error) {
 		return strconv.ParseUint(s, 10, 32)
 	}
 	return 0, fmt.Errorf("entrada inválida")
+}
+
+type arrowReport struct {
+	sender     dbus.Sender
+	subscribed atomic.Bool
+}
+
+func (*arrowReport) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) {
+	return make([]byte, 8), nil
+}
+func (r *arrowReport) StartNotify(sender dbus.Sender) *dbus.Error {
+	if sender != r.sender {
+		return dbus.NewError("org.bluez.Error.NotAuthorized", nil)
+	}
+	r.subscribed.Store(true)
+	fmt.Println("HOGP_SUBSCRIBED")
+	return nil
+}
+func (r *arrowReport) StopNotify(sender dbus.Sender) *dbus.Error {
+	if sender != r.sender {
+		return dbus.NewError("org.bluez.Error.NotAuthorized", nil)
+	}
+	r.subscribed.Store(false)
+	return nil
+}
+func bluezObjects(c *dbus.Conn) (map[dbus.ObjectPath]map[string]map[string]dbus.Variant, error) {
+	// godbus decodes a{oa{sa{sv}}} as this exact map, not the named map used to export GATT.
+	var all map[dbus.ObjectPath]map[string]map[string]dbus.Variant
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := c.Object("org.bluez", "/").CallWithContext(ctx, "org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).Store(&all)
+	return all, err
+}
+
+func runArrowWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, duration time.Duration) {
+	until := time.Now().Add(duration)
+	sent := false
+	for time.Now().Before(until) {
+		if !sent && r.subscribed.Load() {
+			all, e := bluezObjects(c)
+			if e != nil {
+				fmt.Printf("ARROW_ABORTED: no se pudo leer BlueZ: %v\n", e)
+				return
+			}
+			var peers []string
+			for path, ifaces := range all {
+				if ifaces["org.bluez.Device1"]["Connected"].Value() == true {
+					peers = append(peers, string(path))
+				}
+			}
+			d := all[peer]["org.bluez.Device1"]
+			if arrowAllowed(r.subscribed.Load(), d["Paired"].Value() == true && d["Bonded"].Value() == true, string(peer), peers) {
+				// One attempt, even if a signal fails. This does not claim receipt by Android.
+				sent = true
+				e := arrowRight(func(v []byte) error {
+					return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
+				}, func() { time.Sleep(125 * time.Millisecond) })
+				if e != nil {
+					fmt.Println("ARROW_SIGNAL_FAILED")
+				} else {
+					fmt.Println("ARROW_SIGNAL_EMITTED (recepción Android sin verificar)")
+				}
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !sent {
+		fmt.Println("ARROW_NOT_SENT: falta suscripción activa, vínculo o destinatario único")
+	}
+}
+
+type pnpValue struct {
+	peer  dbus.ObjectPath
+	trace bool
+}
+
+func (p pnpValue) ReadValue(opts map[string]dbus.Variant) ([]byte, *dbus.Error) {
+	if p.trace && opts["device"].Value() == p.peer {
+		fmt.Printf("PNP_READ %d peer=Xiaomi\n", time.Now().UnixMilli())
+	}
+	return []byte{2, 0x17, 0x27, 0xb8, 0x32, 0x16, 0x10}, nil
+}
+
+func observeLink(mac net.HardwareAddr) (func(), error) {
+	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 1)
+	if err != nil {
+		return nil, err
+	}
+	if err = unix.Bind(fd, &unix.SockaddrHCI{Dev: 0xffff, Channel: 2}); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	d := linkObserver{}
+	for i := range d.peer {
+		d.peer[i] = mac[5-i]
+	}
+	fmt.Println("HCI_MONITOR_READY (sin carga útil)")
+	go func() {
+		b := make([]byte, 4096)
+		for {
+			n, err := unix.Read(fd, b)
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil {
+				return
+			}
+			if m := d.accept(b[:n]); m != "" {
+				fmt.Printf("LINK %d %s\n", time.Now().UnixMilli(), m)
+			}
+		}
+	}()
+	return func() { unix.Close(fd) }, nil
 }

@@ -1,17 +1,12 @@
 # Xiaomi MiProjLAS2 como receptor de un segundo mando BLE
 
-Copia técnica del experimento con una Raspberry Pi 5 (HAOS / BlueZ) y un Xiaomi MiProjLAS2 (Android 6.0.1). La Pi se empareja **con su propia dirección Bluetooth y con el código que muestra el Xiaomi**. El mando físico se conserva. No usar esta herramienta sobre dispositivos ajenos ni sobre una pareja que ya funciona.
+Experimento con Raspberry Pi 5, HAOS / BlueZ y Xiaomi MiProjLAS2 (Android 6.0.1). La Pi usa **su propia dirección Bluetooth y el código que muestra el Xiaomi**. El mando físico se conserva. Solo para equipos propios y una ventana de prueba acordada; no ejecutar sobre una pareja que ya funciona.
 
-## Estado comprobado
-
-- El Xiaomi descubre la Pi como mando y se conecta por BLE. En el montaje probado, un anuncio conectable cada 40 ms permitió que pasase el filtro de proximidad. Se conservó el perfil GATT de prueba.
-- Un agente temporal BlueZ `KeyboardDisplay` recibe `RequestPasskey`. Al mantener la solicitud abierta, el Xiaomi muestra el código. El operador lo introduce en una ventana local enmascarada del Mac; el código viaja por la entrada estándar de SSH y no queda en argumentos, ficheros ni logs.
-- En la prueba del 27 de noviembre de 2026, Android confirmó `BOND_BONDED` y BlueZ siguió mostrando el Xiaomi en `bluetoothctl devices Paired` después de terminar el agente. El operador vio los dos dispositivos conectados en el menú del Xiaomi. Es evidencia de emparejamiento, no de que Android acepte eventos HID de la Pi.
-- Este repositorio conserva una variante parametrizada del agente y del diálogo que se usaron en la prueba. La preparación del acceso administrativo y la apertura de la pantalla de emparejamiento se hacen aparte. No contiene el vínculo, códigos, claves, firmware, capturas, registros brutos ni la lógica de encendido experimental.
+**Resultado en el equipo real:** Android recibió `KEY_RIGHT` (pulsación y liberación) por BLE. En otra prueba, sin teclas, el Xiaomi leyó PnP ID, pero Android informó VID/PID a cero. La Pi inició el primer cierre HCI; tras una reconexión breve Android retiró el vínculo, mientras BlueZ lo conservó. El motivo del primer cierre aún no se conoce. Ver [bitácora técnica](docs/field-notes.md) para la cronología, las pruebas fallidas y los límites de la evidencia.
 
 ## Compilar
 
-Requisitos: Go 1.26.4, macOS con herramientas Swift, Python 3.9+, y una Pi ARM64 con BlueZ y adaptador integrado `hci0`. Para el ensayo hace falta acceso SSH administrativo previamente autorizado **al host que puede registrar GATT y anuncios en BlueZ**, no a cualquier contenedor. El proyecto no abre SSH ni instala servicios.
+Go 1.26.4, macOS con herramientas Swift y Python 3.9+, Pi ARM64 con BlueZ reciente y adaptador `hci0`. El ensayo requiere acceso SSH administrativo **al host HAOS**, no al complemento SSH, que en el montaje probado permitía D-Bus pero no HCI MGMT. El lanzador no abre SSH, no importa claves, no instala servicios y no abre el menú Android. Configura y retira cualquier acceso temporal por separado. Verifica previamente la identidad SSH del host (`StrictHostKeyChecking=yes`).
 
 ```sh
 mkdir -p .build
@@ -21,26 +16,31 @@ swiftc mac/XiaomiPairPrompt.swift -o .build/XiaomiPairPrompt
 
 | Variable | Uso |
 |---|---|
-| `XIAOMI_BLE_PEER` | Dirección Bluetooth del **proyector**, confirmada localmente. No confundir con su IP, la MAC de la Pi o la del mando original. |
-| `PI_SSH_TARGET` | Alias SSH ya configurado por el operador, con host verificado y una identidad autorizada. |
+| `XIAOMI_BLE_PEER` | Dirección Bluetooth del **proyector**, confirmada localmente; no confundir con su IP ni con la MAC de la Pi o del mando original. |
+| `PI_SSH_TARGET` | Alias SSH del host ya configurado por el operador con su identidad autorizada. |
 
-Copia `.env.example` a `.env`, sustituye ambos valores y conserva ese fichero solo en local. La herramienta no lee archivos de claves ni modifica `known_hosts`.
+Copia `.env.example` a `.env`, sustituye ambos valores y conserva ese fichero solo en local, con permisos `0600`. No pongas allí el código de emparejamiento.
 
 ```sh
 set -a; . ./.env; set +a
 python3 mac/pair.py --check-config
 ```
 
-## Ensayo opcional de emparejamiento
+`--check-config` no conecta a la Pi. Desde el host, el binario con `--check-host` sondea el socket de gestión sin cambiar el adaptador; `--check-bluez` consulta las propiedades del peer y no anuncia ni intenta enlazar. Ambos leen `XIAOMI_BLE_PEER`.
 
-Solo si no existe ya el vínculo. En el Xiaomi, abre **Añadir mando**. En el Mac, ejecuta `python3 mac/pair.py` y pulsa **Empezar**. Escribe el código del intento activo cuando aparezca el diálogo del Mac. No pegues códigos en el chat, terminal, `.env` o capturas. Si no aparece, cancela en lugar de adivinar. El agente acepta una sola solicitud del proyector indicado; no se relaja el método de autenticación.
+## Ejecutar una sola prueba
 
-`PI_PAIRED_PEER` significa que BlueZ ve el equipo emparejado. Confirma en el Xiaomi que aparece la Pi junto al mando original. Tras el ensayo, comprueba `Powered: yes`, `Pairable: no`, y cero anuncios de prueba; no elimines el vínculo ni reinicies el Bluetooth para verificarlo. El puerto de depuración del host debe quedar cerrado si se abrió por separado para esta sesión.
+| Comando en el Mac | Qué hace |
+|---|---|
+| `python3 mac/pair.py` | Alta sola. Si la Pi ya encuentra al Xiaomi vinculado, imprime `ALREADY_PAIRED` y no intenta otra alta. |
+| `python3 mac/pair.py --mode observe` | Mantiene GATT unos 110 s y registra lecturas PnP y metadatos HCI del Xiaomi. No emite teclas. |
+| `python3 mac/pair.py --mode arrow` | Intenta emitir una única flecha derecha y su liberación, solo con suscripción activa, vínculo y el Xiaomi como único dispositivo conectado. No envía Power. |
 
-## Siguiente objetivo: controlar el proyector desde Home Assistant
+1. Comprueba que el mando original funciona, que no hay otros clientes usando el adaptador de la Pi y que puedes ver la proyección. En Android deja preparado **Añadir mando**; para una flecha elige un menú donde una pulsación a la derecha sea inocua.
+2. Arranca el modo elegido y pulsa **Empezar** en la ventana del Mac. Si el Xiaomi muestra un código para el intento activo, introdúcelo **solo** en el diálogo enmascarado del Mac. Si no aparece, no adivines ni reutilices uno anterior. Se pasa por la entrada estándar de SSH, nunca en argumentos ni configuración. Los modos experimentales no ordenan borrar vínculos ni desconectar, pero habilitan temporalmente el alta y pueden recibir una solicitud nueva incluso si BlueZ conserva un vínculo obsoleto. Android puede volver a olvidar el vínculo de la Pi.
+3. `HOGP_SUBSCRIBED` significa suscripción; `ARROW_SIGNAL_EMITTED` significa emisión local. Solo `getevent -lt` en Android mostrando `KEY_RIGHT DOWN`/`UP` o una reacción visible inequívoca verifica recepción. ADB no debe inyectar ninguna tecla. Lee ambos extremos para verificar persistencia; `PI_PAIRED_PEER` solo comprueba el lado BlueZ.
+4. Antes y después comprueba `Powered: yes`, `Pairable: no` y cero anuncios de prueba. El lanzador restablece `Pairable` y borra el binario temporal; el anuncio tiene duración acotada incluso si falla la limpieza. Tras una interrupción, comprueba el adaptador por separado. Si abriste SSH temporalmente, retira la autorización usada y verifica que el puerto queda cerrado.
 
-1. Reusar el vínculo sin volver a emparejar: servir GATT con el mismo adaptador y la misma identidad; observar reconexión, cifrado y suscripción al informe HID. Confirmar que Android registra la Pi como entrada.
-2. Enviar una sola pulsación inocua, por ejemplo una flecha en el menú, seguida de su liberación. Verificar el evento de entrada y el cambio visible sin usar ADB para simular esa tecla. Si Android no suscribe, resolver primero el mapa y las referencias de informe.
-3. Solo tras probar la tecla, exponer un servicio local y acotado a HA. Validar una acción desde HA de extremo a extremo antes de probar Power. Mantener el apagado ADB como alternativa y no tocar el enchufe.
+Para ejecutar las pruebas puras en macOS: `go test -v arrow_gate.go arrow_gate_test.go link_metadata.go link_metadata_test.go`. En Linux, `go test -v ./...` incluye asimismo las de validación de configuración y emparejamiento. Las pruebas unitarias no cambian Bluetooth.
 
-El encendido BLE existente es un flujo separado del control HID. El apagado BLE y las teclas desde HA todavía no están implementados ni verificados.
+No se publican valores de autenticación, claves, vínculos, configuraciones reales, APK, trazas brutas ni lógica de wake. Los modos del repositorio son experimentales; no hay servicio HA de control ni apagado BLE desplegado. Mantén el encendido BLE existente y el apagado ADB como rutas separadas.
