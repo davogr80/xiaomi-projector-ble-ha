@@ -115,3 +115,11 @@ Dato aportado por el operador: en el mando físico, Menú requiere mantener puls
 Captura del mando original con `getevent -lt` (sin tocar la Pi): pulsando Menú 1-2 s, Android registró `KEY_COMPOSE` en `/dev/input/event10` con ~1,1 s de sujeción — no `KEY_MENU`. `KEY_COMPOSE` es el mapeo del kernel para el uso HID `0x65` ("Keyboard Application"), distinto del `0x76` probado antes.
 
 Se cambió `MENU_LONG` a `0x65` en la misma secuencia ya verificada, sin tocar el mapa HID ni añadir nada. `getevent` capturó `KEY_COMPOSE DOWN`→`UP` con 1,485 s de sujeción, idéntico al código del mando físico, y **David confirmó visualmente que el menú se abrió en el proyector real**. Botones verificados hasta ahora, todos por el mismo canal GATT único: flechas, Aceptar, Volumen +/−, Power (apagado real) y Menú (efecto visible real). Pendiente: Home, que necesitaría resolver el problema de la segunda característica GATT documentado arriba, o encontrar si tiene también un código de teclado equivalente como pasó con Menú.
+
+## Reconexión sin PIN — cerrado sin éxito
+
+Se extendió la espera de suscripción del modo `keys` de 45 s a 160 s, sin agente de emparejamiento ni asistente «Añadir mando» (modo no destructivo, ya verificado que no desempareja). Resultado peor que el intento anterior con esta misma vía: Android entró en un bucle continuo de conectar/desconectar (`reason=0x13`, una vez `reason=0x3e`) durante toda la ventana, sin completar ni un descubrimiento de servicios, mucho menos suscribirse. El vínculo sobrevivió intacto y el proyector no se vio afectado.
+
+Hipótesis de por qué empeoró respecto al intento anterior (donde al menos completaba un descubrimiento limpio): los ensayos de Home dejaron probablemente la caché GATT de Android en un estado inconsistente para la dirección de la Pi. No se puede confirmar sin tocar los ajustes de Bluetooth de Android, lo que no se ha autorizado.
+
+**Conclusión:** reconectar sin repetir el PIN no es viable con el conocimiento actual. La vía recomendada para una acción de HA es repetir el ciclo completo de alta cada vez (PIN leído de pantalla automáticamente, sin intervención humana), que tarda 15-25 s de extremo a extremo. No se sigue investigando esta vía por ahora.

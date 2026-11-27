@@ -80,3 +80,5 @@ Repitiendo el mismo patrón de alta (`xiaomi_pair_keys.py`, modo `pair-keys`) y 
 **Pulsación larga (Menú):** probado `0x76` con ~1,5 s de sujeción por el mismo canal verificado — se entregó correctamente (`KEY_PROPS DOWN`/`UP` con esa duración exacta), pero Android traduce `0x76` a `KEY_PROPS`, no `KEY_MENU`; falta encontrar el código real que usa el mando original. Detalle en [docs/field-notes.md](docs/field-notes.md).
 
 **Menú confirmado:** capturando el mando original con `getevent` se vio que envía `KEY_COMPOSE`, que corresponde a HID `0x65` ("Keyboard Application"), no `0x76`. Con ese código, el menú se abrió en el proyector real. Flechas, Aceptar, Volumen +/−, Power y Menú verificados con el mismo canal único.
+
+**Reconexión sin PIN:** cerrada sin éxito tras extender la espera a 160 s; el resultado fue peor que antes (Android ni completa el descubrimiento de servicios). Recomendación: repetir el ciclo completo de alta cada vez (automático, ~15-25 s, sin intervención humana) para una futura acción de HA. Detalle en [docs/field-notes.md](docs/field-notes.md).

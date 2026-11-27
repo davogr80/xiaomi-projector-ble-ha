@@ -165,7 +165,7 @@ func main() {
 		duration = 150 * time.Second
 	}
 	if *mode == "keys" {
-		duration = 90 * time.Second
+		duration = 180 * time.Second
 	}
 	if *mode == "pair-keys" {
 		duration = 150 * time.Second
@@ -175,9 +175,9 @@ func main() {
 		case "pair-power":
 			runPowerProbe(c, ch, peer, report, liveLink, duration, 130*time.Second)
 		case "keys":
-			runKeysWindow(c, ch, report, liveLink, duration)
+			runKeysWindow(c, ch, report, liveLink, duration, 160*time.Second)
 		case "pair-keys":
-			runKeysWindow(c, ch, report, liveLink, duration)
+			runKeysWindow(c, ch, report, liveLink, duration, 45*time.Second)
 		case "arrow":
 			runArrowWindow(c, ch, peer, report, duration)
 		default:
@@ -648,8 +648,8 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 // Secuencia de teclas inofensiva para verificar que el mando llega a Android:
 // derecha, izquierda, abajo, arriba y aceptar, cada una pulsada y soltada con
 // una pausa. No envía Power ni ninguna tecla con efecto irreversible.
-func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkObserver, duration time.Duration) {
-	deadline := time.Now().Add(45 * time.Second)
+func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkObserver, duration, subWait time.Duration) {
+	deadline := time.Now().Add(subWait)
 	for time.Now().Before(deadline) {
 		if r.subscribed.Load() || (obs != nil && obs.subscribed.Load()) {
 			break
