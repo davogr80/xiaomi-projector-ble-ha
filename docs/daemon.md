@@ -765,6 +765,102 @@ tiempo.
 Tras la prueba el vínculo nuevo queda sano (Pi `Bonded: yes` + Android 12,
 conectado); el mando original, intacto. Sin `git push`.
 
+## 7.9 Segunda prueba: reconexión limpia y reinicio real del proyector (2026-11-28 00:36–00:50)
+
+Objetivo doble, autorizado por el operador: (a) confirmar una tecla más tras una
+reconexión **sin repetir el alta** y (b) medir si el vínculo sobrevive a un
+**reinicio real** del proyector (apagado/encendido por los scripts de HA, no un
+simple corte de Bluetooth). Binario `afa059c1…637d`, unidad transitoria
+`hogpd-test` **sin** `--commission`.
+
+**Punto de partida.** `bluetoothctl info AA:BB:CC:DD:EE:01` → `Bonded: yes`,
+`LE.Bonded: yes`, `Connected: yes` (enlace heredado de la sesión de alta),
+`info` con **0** coincidencias de `ServiceChanged`. Daemon arrancado a las
+23:36:29Z: `HOGPD_GATT_REGISTERED root=/hogpd nodes=7`,
+`HOGPD_API_READY`, y `/state` en 23:36:35Z:
+`bonded=true, connected=true, subscribed=false, blocked="not_subscribed"`.
+
+**Resultado (a): no hubo segunda tecla; el enlace no se reabre solo.**
+
+- El enlace que veía BlueZ era el resto de la sesión de alta: Android no abrió
+  una conexión GATT nueva contra la aplicación recién registrada, así que
+  `subscribed` siguió en `false` y `POST /key {"name":"right"}` respondió
+  **HTTP 409** `{"error":"not_ready","ok":false,"reason":"not_subscribed"}`.
+- Se hizo **un** reset de enlace no destructivo (`bluetoothctl disconnect`,
+  23:37:24Z, bond intacto) para forzar rediscovery. Durante 90 s Android no
+  reinició la conexión: `connected=false`, `advertising=true`,
+  `blocked="link_not_tracked"`.
+- `bluetoothctl connect` desde la Pi falla con
+  `org.bluez.Error.Failed le-connection-abort-by-local`: en BLE solo el
+  *central* (Android) puede iniciar la conexión; el periférico no puede
+  conectar al host. No es un fallo de bond.
+- **`LOCAL_DISCONNECT_COMMAND`: exactamente 1** en toda la corrida, a las
+  23:37:24Z y provocado por ese `bluetoothctl disconnect` manual
+  (`MGMT_DISCONNECT cookie=0x00000001` → `LOCAL_DISCONNECT_COMMAND reason=0x13`
+  → `DISCONNECTED reason=0x16`). Ninguno espontáneo del daemon.
+
+**Resultado (b): el bond de la Pi sobrevive; el de Android no.**
+
+Secuencia real: `script.proyector_apagar` (23:42:31Z, `switch.proyector` a
+`off`, ADB 5555 cerrado y `adb connect` con timeout) → espera ~25 s →
+`script.proyector_encender_ble` (`hassio.app_start
+local_xiaomi_ble_wake_trial`) → Android arranca (ADB 5555 abierto,
+`media_player` `idle`, fuente `com.xiaomi.mitv.tvplayer`, 23:44:23Z).
+
+- La Pi conserva el vínculo: `bonded=true` ya en 23:43:23Z y
+  `Bonded: yes`/`LE.Bonded: yes` al terminar. El reinicio **no** borra el bond
+  del lado Pi.
+- Android **sí** lo pierde. `logcat -s BondStateMachine` muestra, cada ~7 s,
+  `createBond BondState is:10` (BOND_NONE) seguido de
+  `bondStateChangeCallback: Status: 11|12 … newState: 0`: vuelve a quedar en
+  `BOND_NONE`. Es decir, tras el ciclo real de alimentación Android ya no tiene
+  el bond y su HID host intenta emparejar de cero en bucle (el anuncio del
+  daemon lo dispara), sin ventana de alta que lo acepte.
+- Consecuencia en el aire: bucle `CONNECTED` → `DISCONNECTED reason=0x13` en
+  ~0,1 s (y algún `reason=0x3e`, fallo de establecimiento), cada ~7 s.
+  `subscribed` nunca pasa a `true`, `keys_accepted=0`, `generation` sube en cada
+  reintento. `POST /key` sigue devolviendo **409 `not_subscribed`**. No se
+  forzó nada: ni alta, ni borrado de bond, ni UI por ADB.
+- **El vínculo no es simétrico tras un reinicio real**: Pi `Bonded: yes` +
+  Android `BOND_NONE`. El daemon persistente **no** sobrevive por sí solo a un
+  reinicio del proyector; hace falta una nueva alta con consentimiento del
+  operador (procedimiento de §7.8, que empieza borrando el vínculo de la Pi).
+
+**Matiz importante a §7.8: la ausencia de `[ServiceChanged]` no es duradera.**
+
+- En el arranque del daemon, con el enlace heredado aún arriba, el log registra
+  **2** indicaciones `opcode=0x1d attr=0x0008` (23:36:29Z), las primeras de
+  toda la serie: el `RegisterApplication` nuevo cambia la base GATT y BlueZ
+  envía *Service Changed* al cliente ya conectado. Android se suscribe a
+  Service Changed en **cada** conexión GATT (es obligatorio en su cliente), así
+  que el CCC vuelve a persistirse: a las 00:48 el `info` pasó de 799 a **828
+  bytes** con `[ServiceChanged] CCC_LE=2`.
+- Por tanto, borrar el vínculo fantasma de §7.8 elimina el CCC *heredado* y
+  evitó el corte en aquella prueba, pero cualquier conexión GATT posterior de
+  Android vuelve a crear ese CCC. El corte de 30 s de §7.7 sigue siendo posible
+  en la siguiente conexión que llegue a suscribirse; en esta corrida no se
+  observó porque los enlaces se cerraban en ~0,1 s por el bucle de
+  emparejamiento, no por el temporizador ATT.
+
+**Limpieza verificada.** `hogpd-test` parado (`inactive`), log de la corrida en
+`/mnt/data/hogpd-live-20261128/run-79.log` (219 líneas), `ListSSHAuthKeys` =
+`[]`, `dropbear` parado y `22222` cerrado, `authorized_keys` del complemento
+SSH con sus **3 líneas** originales (570 bytes, sha256 `ffb9480d…ccf3`), bond
+Pi↔Xiaomi mantenido (`Bonded: yes`; no se borró), mando original intacto (no
+hay vínculo BREDR suyo en la Pi y no se tocó). Proyector y amplificador quedaron
+apagados por los scripts de HA. Sin `git push`.
+
+**Cierre de la investigación (segunda ronda, misma noche).** Se repitió el
+encendido por BLE para comprobar si el bucle era un artefacto del daemon: con
+`hogpd-test` **parado** y el proyector recién arrancado (ADB 5555 abierto), la Pi
+seguía con `Bonded: yes` y `info` con `[ServiceChanged] CCC_LE=2`; no se abrió
+ninguna alta ni se tocó el bond. La causa raíz queda fijada como **pérdida del
+vínculo en el lado Android en cada reinicio real** (`BondState` vuelve a 10/
+`BOND_NONE` y `createBond` falla en bucle): no es un fallo del daemon ni del
+estado del advertising, y **no se puede corregir desde el daemon sin repetir el
+emparejamiento**, que requiere autorización explícita del operador y ventana
+`--commission`. No se implementó ningún cambio especulativo.
+
 ## 8. Integración HA: fase separada
 
 No está lista ni demostrada. La API escucha en loopback **del host**; el
