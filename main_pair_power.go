@@ -673,10 +673,10 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 	}{
 		{"RIGHT", 0x4f, wait}, {"LEFT", 0x50, wait}, {"DOWN", 0x51, wait}, {"UP", 0x52, wait},
 		{"SELECT", 0x28, wait}, {"VOL_UP", 0x80, wait}, {"VOL_DOWN", 0x81, wait},
-		// En el mando original, Menú necesita mantenerse pulsado 1-2 s;
-		// probamos lo mismo (usage 0x76, "Keyboard Menu") por el mismo canal
-		// ya verificado, sin tocar el mapa HID ni añadir nada nuevo.
-		{"MENU_LONG", 0x76, longPress},
+		// El mando original envía KEY_COMPOSE (visto con getevent, ~1.1 s de
+		// sujeción) para Menú, que corresponde a HID 0x65 ("Keyboard
+		// Application"), no a 0x76 ("Keyboard Menu", que mapea a KEY_PROPS).
+		{"MENU_LONG", 0x65, longPress},
 	} {
 		if err := keyboardReport(k.usage, emit, k.wait); err != nil {
 			fmt.Println("KEY_EMIT_ERROR", k.name)
