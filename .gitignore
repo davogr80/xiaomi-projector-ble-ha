@@ -1,0 +1,12 @@
+/.env
+/.build/
+__pycache__/
+*.pklg
+*.btsnoop
+*.log
+*.apk
+*.jpeg
+*.pem
+*.key
+*.pub
+.DS_Store
