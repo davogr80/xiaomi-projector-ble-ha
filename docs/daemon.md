@@ -669,6 +669,102 @@ Limpieza verificada: `hogpd-test` parado, drop-in retirado,
 `bluetooth.service` reiniciado sin `-d`, `ListSSHAuthKeys` vacío, `dropbear`
 parado y `22222` cerrado, `/run/hogpd-passkey.fifo` borrado. Sin `git push`.
 
+### 7.8 Borrado del vínculo fantasma: el problema de raíz queda resuelto (2026-11-28 00:29–00:34)
+
+Prueba autorizada explícitamente por el operador: borrar en la Pi el vínculo
+asimétrico con `AA:BB:CC:DD:EE:01` (MiProjLAS2) y repetir el alta manual una
+vez. Solo se tocó el vínculo Pi↔Xiaomi; el mando original y su vínculo con el
+proyector no se tocaron en ningún momento (no aparece en la Pi: está vinculado
+al proyector, no al adaptador del host).
+
+**Estado previo (confirma la premisa de §7.7).** `bluetoothctl info`:
+`Paired: yes`, `Bonded: yes`, `Connected: no`. Enumeración de dispositivos con
+`Bonded: yes` en la Pi: **solo** `AA:BB:CC:DD:EE:01 MiProjLAS2` (una única
+entrada, sin ambigüedad). Fichero
+`/var/lib/bluetooth/AA:BB:CC:DD:EE:02/AA:BB:CC:DD:EE:01/info` con sección
+`[ServiceChanged]` y `CCC_LE=2`; `attributes` de 154 bytes. Es decir: la Pi
+reenviaba el *Service Changed* a un peer que Android ya consideraba
+`BOND_NONE`.
+
+**Borrado.** `bluetoothctl remove AA:BB:CC:DD:EE:01` →
+`[DEL] Device … MiProjLAS2`, `Device has been removed`. Verificación:
+`bluetoothctl devices` ya no lista la dirección, el directorio
+`/var/lib/bluetooth/AA-BB-CC-DD-EE-02/AA:BB:CC:DD:EE:01/` desaparece y la
+enumeración de dispositivos vinculados de la Pi queda **vacía** (no había otro
+vínculo que pudiera verse afectado).
+
+**Alta limpia** (mismo binario `afa059c1…637d`, unidad transitoria
+`hogpd-test`, `--commission --commission-window=3m`, FIFO 0600, UI «Añadir
+mando» abierta **una** vez por ADB, PIN leído de `uiautomator` y entregado por
+el FIFO):
+
+```
+00:31:54.909  Android BondStateMachine: 10 -> 11 (BOND_BONDING)
+00:31:58.365  sspRequestCallback ... pairingVariant 3 passkey: 290153
+00:32:10.023  Android BondStateMachine: 11 -> 12 (BOND_BONDED)
+              StableState(): Entering Off State
+00:32:10      daemon: HOGPD_PASSKEY_SUBMITTED
+              HOGPD_COMMISSION_END reason=bonded bonded=true
+              ATC_SUB_WRITE attr=0x0009 -> HOGPD_HOGP_SUBSCRIBED
+              HOGPD_READY_FOR_KEYS
+00:33:34      POST /key {"name":"right"} -> 200, keys_accepted=1
+00:34:07      /state: bonded=true connected=true subscribed=true
+```
+
+**Evidencia de que la indicación ya no existe:**
+
+- `grep -c "opcode=0x1d" daemon.log` = **0** en toda la corrida. No hubo
+  ningún *Service Changed* en el aire (antes salía siempre al registrar la app
+  GATT con el peer vinculado).
+- Ningún `LOCAL_DISCONNECT_COMMAND` después del bond; los tres `DISCONNECTED
+  reason=0x13` del log son de los intentos previos al alta, mientras el PIN
+  aún no se había entregado (`HOGPD_PASSKEY_NOT_SUBMITTED`), no del ciclo
+  posterior.
+- El vínculo nuevo **no tiene** sección `[ServiceChanged]` en `info` y
+  `attributes` solo contiene los rangos GATT (`0x2800`), sin CCC de `0x0008`:
+  BlueZ no tiene nada que reenviar, así que el temporizador de 30 s de
+  `att.c:timeout_cb` no se arma. Es exactamente el mecanismo previsto en §7.7.
+- El enlace aguantó >2 min desde el bond en `READY_FOR_KEYS`/`subscribed=true`
+  (objetivo: 60–90 s) y la tecla `right` se entregó
+  (`keys_accepted=1`, `press_accepted`/`release_accepted`).
+
+**Conclusión.** Con el CCC persistido del vínculo fantasma eliminado, el alta
+es simétrica (Android en 12, Pi `Bonded: yes`), no se envía *Service Changed* y
+desaparece la carrera de 30 s. Borrar el vínculo fantasma **resuelve el
+problema de raíz** en este escenario; el corte de §7.7 no reaparece.
+
+**Procedimiento de recuperación recomendado** (acción explícita del operador,
+**no automática**; el daemon nunca debe borrar vínculos):
+
+1. Confirmar el caso asimétrico: Pi `Bonded: yes` y Android en `BOND_NONE`
+   (logcat `BondStateMachine`, sin `NewState: 12`).
+2. Comprobar que la dirección es la del proyector y que no hay otro dispositivo
+   vinculado en la Pi que pudiera confundirse (`bluetoothctl devices`,
+   enumerar `Bonded: yes`).
+3. `bluetoothctl remove AA:BB:CC:DD:EE:01` y verificar que el directorio
+   `/var/lib/bluetooth/<adapter>/AA:BB:CC:DD:EE:01/` ya no existe.
+4. Abrir una ventana de alta (`--commission`) y emparejar de nuevo desde la UI
+   del proyector. Tras el bond, comprobar que `info` **no** tiene
+   `[ServiceChanged]`.
+5. Nunca tocar el mando original ni su vínculo: el mando está emparejado al
+   proyector, no al adaptador del host.
+
+**Observaciones que no bloquean.** Durante la ventana aparecieron
+`HOGPD_ADVERTISING_FLAGS_FALLBACK reason=cannot allocate memory` y
+`HOGPD_ADVERTISING_FAILED`, seguidos de `HOGPD_ADVERTISING_ON`; los enlaces se
+completaron igual (Android conecta por dirección conocida). Los tres intentos
+previos al PIN se cerraron a los ~29–30 s sin `0x1d` de por medio: ese corte es
+del lado Android al caducar el diálogo de passkey, distinto del `timeout_cb` de
+BlueZ, y no se investigó más porque no afecta al flujo con PIN entregado a
+tiempo.
+
+**Limpieza verificada.** `hogpd-test` parado (`inactive`), FIFO borrado,
+`ListSSHAuthKeys` = `[]`, `dropbear` parado y `22222` cerrado,
+`authorized_keys` del complemento SSH con sus **3 líneas** originales
+(570 bytes, sin cambios), log en `/mnt/data/hogpd-live-20261128/run-78.log`.
+Tras la prueba el vínculo nuevo queda sano (Pi `Bonded: yes` + Android 12,
+conectado); el mando original, intacto. Sin `git push`.
+
 ## 8. Integración HA: fase separada
 
 No está lista ni demostrada. La API escucha en loopback **del host**; el
