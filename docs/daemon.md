@@ -515,6 +515,70 @@ arm64 local (el puerto 22222 del host está cerrado y no quedan claves
 temporales), así que queda pendiente en la próxima sesión con acceso. `go test`
 en macOS no aplica: el paquete usa `unix.AF_BLUETOOTH`/`SockaddrHCI` solo Linux.
 
+### 7.6 Prueba en vivo con `bluetoothd -d` (2026-11-27 23:52–23:58)
+
+Objetivo: capturar el log interno de BlueZ en la ventana del corte. Como el
+`bluetoothd` de HAOS 18.5 (BlueZ 5.85) está compilado con `DBG` pero arranca sin
+`-d`, se añadió un drop-in **volátil** en
+`/run/systemd/system/bluetooth.service.d/debug.conf` (`ExecStart=` vacío +
+`ExecStart=/usr/libexec/bluetooth/bluetoothd -d`), se hizo `daemon-reload` y se
+reinició **solo `bluetooth.service`** (no HA ni la Pi). El drop-in se retiró y
+el servicio se reinició sin `-d` al terminar; el vínculo local del mando siguió
+`Bonded: yes` antes y después.
+
+Corrida de alta (23:52:57, `--commission --commission-window=3m`, mismo binario
+`afa059c1…637d`, UI «Añadir mando» abierta una sola vez por ADB, PIN por FIFO
+0600):
+
+```
+23:53:21.090  TX 0x02 (Exchange MTU Request, cliente GATT de bluetoothd)
+23:53:21.090  TX 0x1d attr=0x0008   (Service Changed, indicación)
+23:53:23.07   Android 11 → 12 (BOND_BONDED)
+23:53:50      bluetoothd: src/gatt-database.c:service_changed_conf()
+23:55:40      POST /key right → 200, keys_accepted=1
+```
+
+- La confirmación `0x1e` llegó **29,729 s** después de la indicación: dentro del
+  `ATT_TIMEOUT_INTERVAL` de 30 s. `journalctl -u bluetooth` de toda la ventana
+  (con `-d`) no contiene **ni una** línea `Operation timed out`,
+  `Received unexpected ATT response` ni `unexpected/invalid ATT confirmation`.
+- El enlace aguantó **2 min 43 s** con `subscribed=true`, Android en
+  `NewState: 12` y sin `LOCAL_DISCONNECT_COMMAND`; la flecha derecha se entregó
+  (`keys_accepted=1`). Es la primera corrida con vínculo **y** tecla real
+  sostenidos.
+- Dos ciclos más de la misma indicación (reinicio del daemon sin tocar la UI):
+  confirmada a **29,97 s** (23:56:45) y sin corte; el ACL siguió arriba. En esos
+  ciclos Android no reescribió el CCC del informe, así que `subscribed` quedó en
+  `false` y `/key` respondió `409 not_ready` (la API no encola): reiniciar el
+  daemon re-registra la app GATT y pierde la suscripción sobre un ACL vivo.
+
+Comparación con la corrida que sí falló (§7.4/7.5): allí la confirmación llegó
+**30,667 s** después de la indicación (fuera del límite de 30 s) y el corte
+llegó 3,353 s después de esa confirmación. Las tres corridas de hoy sitúan la
+latencia de Android en 29,7–30,7 s, justo sobre el temporizador de indicación de
+BlueZ.
+
+Qué queda demostrado y qué no:
+
+- **Demostrado:** el corte no es determinista; aparece solo en la corrida con
+  confirmación > 30 s. El `Service Changed` que arma ese temporizador lo envía
+  `bluetoothd` al registrar/renovar la app GATT con el peer vinculado
+  (`gatt_db_service_added` → `send_service_changed`), no el daemon.
+- **No demostrado:** la rama exacta de `att.c`. Las dos candidatas
+  (`timeout_cb`, `att.c:474-506`, y confirmación inesperada, `att.c:886-895`)
+  cortan **inmediatamente**; ninguna explica el retardo de 3,35 s observado en
+  la corrida fallida, y esa corrida es anterior a `-d`, así que no hay línea que
+  la nombre.
+- **Prueba discriminante que falta:** repetir el alta hasta que la confirmación
+  caiga > 30 s **con `-d` activo** y leer en `journalctl -u bluetooth` la línea
+  exacta (`Operation timed out: 0x1d` vs `Received unexpected/invalid ATT
+  confirmation`). Sin esa línea no se toca código: cualquier mitigación
+  (suprimir el `Service Changed`, CCC a cero, orden de handles) cambia el perfil
+  físico verificado y no tiene causalidad probada.
+
+Limpieza verificada: `hogpd-test` parado, drop-in retirado, `bluetooth.service`
+sin `-d`, `/root/.ssh/authorized_keys` borrado (0 claves, `22222` cerrado) y
+`Bonded: yes` intacto. No se ejecutó `git push`.
 
 ## 8. Integración HA: fase separada
 
