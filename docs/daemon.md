@@ -580,6 +580,95 @@ Limpieza verificada: `hogpd-test` parado, drop-in retirado, `bluetooth.service`
 sin `-d`, `/root/.ssh/authorized_keys` borrado (0 claves, `22222` cerrado) y
 `Bonded: yes` intacto. No se ejecutó `git push`.
 
+### 7.7 Corte fallido capturado con `-d`: línea exacta (2026-11-28 00:05–00:06)
+
+La prueba discriminante de §7.6 ya está hecha. Con `bluetoothd -d` activo, una
+sola muestra bastó: la confirmación de Android llegó **97 ms después** del
+límite y `bluetoothd` cortó el enlace. Línea decisoria, con precisión de
+microsegundos (`journalctl -o short-precise`), copiada a
+`/mnt/data/hogpd-live-20261128/bluetoothd-debug-window.log`:
+
+```
+00:05:58.606724  src/shared/att.c:timeout_cb() (chan 0x558d96b210) Operation timed out: 0x1d
+```
+
+Secuencia completa (mismo reloj del host, daemon `afa059c1…637d`,
+`--commission --commission-window=30m`, UI «Añadir mando» abierta **una** vez
+por ADB, PIN por FIFO 0600):
+
+```
+00:05:33.943  LINK CONNECTED handle=0x0040
+00:05:33.968  bluetoothd: gatt-database.c:send_notification_to_device() GATT server sending indication
+              (la indicación queda ENCOLADA al conectar; aún no sale)
+00:05:58.606  LINK TX opcode=0x1d attr=0x0008          <-- Service Changed en el aire
+00:05:59.909  Android BondStateMachine: 11 -> 12
+00:06:28.606724  att.c:timeout_cb() Operation timed out: 0x1d
+00:06:28.606750  gatt-database.c:service_changed_conf()   <-- callback de descarte, no la confirmación real
+00:06:28.606835  att.c:disconnect_cb() Failed to obtain disconnect error: Bad file descriptor
+00:06:28.703  LINK RX opcode=0x1e                     <-- confirmación 30,097 s después de 0x1d
+00:06:32.860  LINK LOCAL_DISCONNECT_COMMAND reason=0x13
+00:06:32.933  LINK DISCONNECTED reason=0x16
+00:06:32.934  bluetoothd: adapter.c:dev_disconnected() ... reason 2
+00:06:33.629  Android BondStateMachine: 12 -> 10 (borra el vínculo de su lado)
+```
+
+Qué queda demostrado, punto por punto:
+
+- **La rama es `timeout_cb`** (`src/shared/att.c:474`), no una confirmación
+  inesperada ni una respuesta inesperada: el `0x1e` llegó cuando el canal ATT
+  ya estaba cerrado, así que `handle_conf` no lo procesó. El temporizador se
+  armó en `can_write_data()` al escribir el `0x1d` y venció a los
+  **30,0007 s** exactos (`ATT_TIMEOUT_INTERVAL 30000`, `att.c:32`).
+- **El retardo de 3,3–4,3 s que §7.6 no explicaba no es la decisión**: es el
+  desmontaje posterior a `io_shutdown(chan->io)`. `timeout_cb` cierra el canal
+  ATT de inmediato (a las 00:06:28.606) y el kernel tarda ~4,3 s en tirar el
+  ACL (`dev_disconnected` a las 00:06:32.934). En la corrida fallida de 23:29
+  fueron 3,353 s por lo mismo.
+- **El margen es de décimas**: la confirmación de Android cae en 29,7–30,7 s
+  (cuatro muestras: 29,729 / 29,970 / 30,097 / 30,667 s). Una de cada cuatro
+  cruza el límite. No hay holgura que el daemon pueda ampliar.
+- **`service_changed_conf()` a las .606750 no es la confirmación**: es el
+  callback de descarte que `disc_att_send_op()` invoca al vencer el
+  temporizador. Confirma que la indicación seguía pendiente en ese instante.
+
+Por qué **no es arreglable desde el daemon** (revisados `daemon_commission.go`,
+`hogpd.go`, `main_pair_power.go` y el código de BlueZ 5.85):
+
+1. La indicación la encola BlueZ, no el daemon, en dos rutas de núcleo:
+   `gatt_db_service_added()` → `send_service_changed()` en **cada**
+   `RegisterApplication` (`gatt-database.c:1587-1593`) y
+   `btd_gatt_database_restore_svc_chng_ccc()` en el arranque del adaptador
+   (`adapter.c:9454`), que notifica `0x0001–0xFFFF` a todo dispositivo vinculado
+   con CCC persistido. Ambas son incondicionales: no comparan el *hash* de la
+   base, así que **estabilizar los handles no las evita**.
+2. Si el peer está desconectado, la indicación queda pendiente
+   (`state_set_pending`) y se envía en cuanto el servidor GATT conecta
+   (`btd_gatt_database_server_connected`): exactamente las 00:05:33.968. El
+   daemon no puede impedir que BlueZ tenga un `pending` para un peer vinculado
+   con `[ServiceChanged] CCC_LE=2` (valor que persiste el propio BlueZ y que
+   escribe Android).
+3. Registrar más tarde no mejora nada: si el peer ya está conectado,
+   `send_service_changed` envía la indicación **de inmediato**, con el mismo
+   temporizador de 30 s y la misma latencia de Android. No registrar no es una
+   opción: sin app GATT no hay HID que Android pueda descubrir.
+4. El temporizador (30 s) y la latencia de confirmación (~30 s) están fuera del
+   proceso. Ninguna llamada de `GattManager1`/`AgentManager1` los toca.
+
+Las únicas salidas son de sistema operativo, no de este repositorio: parchear
+`ATT_TIMEOUT_INTERVAL` en el `bluetoothd` de HAOS, o borrar el CCC persistido
+de *Service Changed* del dispositivo (cambia el perfil verificado y Android
+puede reescribirlo). **No se modifica código**: el daemon no tiene ninguna
+acción que mueva esa carrera.
+
+Estado tras la prueba: el vínculo del Pi sigue `Bonded: yes`; Android borró su
+lado (12→10) al perder el enlace, el mismo caso asimétrico ya documentado. El
+mando original no se tocó. `authorized_keys` del complemento SSH verificado con
+sus 3 líneas antes y después (el incidente previo no se reprodujo).
+
+Limpieza verificada: `hogpd-test` parado, drop-in retirado,
+`bluetooth.service` reiniciado sin `-d`, `ListSSHAuthKeys` vacío, `dropbear`
+parado y `22222` cerrado, `/run/hogpd-passkey.fifo` borrado. Sin `git push`.
+
 ## 8. Integración HA: fase separada
 
 No está lista ni demostrada. La API escucha en loopback **del host**; el
