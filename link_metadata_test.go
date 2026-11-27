@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -81,6 +82,66 @@ func TestSubscriptionAttributeIndex(t *testing.T) {
 	got := d.accept(write)
 	if got != "ATC_SUB_WRITE handle=0x0040 attr=0x0008" {
 		t.Fatalf("subscription attribute misread: %q", got)
+	}
+}
+
+func TestSnapshotReturnsCoherentLinkState(t *testing.T) {
+	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}}
+	connect := []byte{3, 0, 0, 0, 20, 0, 0x3e, 19, 1, 0, 0x40, 0, 1, 0, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0}
+	d.accept(connect)
+	s := d.snapshot()
+	if !s.tracked || s.handle != 0x40 || s.generation != 1 {
+		t.Fatalf("unexpected connected snapshot: %+v", s)
+	}
+	disconnect := []byte{3, 0, 0, 0, 6, 0, 5, 4, 0, 0x40, 0, 0x13}
+	d.accept(disconnect)
+	s = d.snapshot()
+	if s.tracked || s.handle != 0x40 || s.generation != 1 {
+		t.Fatalf("unexpected disconnected snapshot: %+v", s)
+	}
+}
+
+func TestConcurrentAcceptAndSnapshot(t *testing.T) {
+	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}}
+	connect := []byte{3, 0, 0, 0, 20, 0, 0x3e, 19, 1, 0, 0x40, 0, 1, 0, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5000; i++ {
+			d.accept(connect)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5000; i++ {
+			_ = d.snapshot()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestLinkOKRequiresSameLiveSubscribedGeneration(t *testing.T) {
+	live := linkState{handle: 0x40, tracked: true, generation: 7, monitorOK: true}
+	if !linkOK(live, 7, true) {
+		t.Fatal("current subscribed connection must be allowed")
+	}
+	for _, tc := range []struct {
+		name  string
+		state linkState
+		gen   uint64
+		sub   bool
+	}{
+		{"stale generation", live, 6, true},
+		{"no subscription", live, 7, false},
+		{"monitor dead", linkState{handle: 0x40, tracked: true, generation: 7, monitorOK: false}, 7, true},
+		{"disconnected", linkState{handle: 0x40, tracked: false, generation: 7, monitorOK: true}, 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if linkOK(tc.state, tc.gen, tc.sub) {
+				t.Fatal("unsafe state was allowed")
+			}
+		})
 	}
 }
 

@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 import xiaomi_att_host_trial as lab
+from power_outcome import can_confirm_power_off, classify_attempt
 from xiaomi_pair_local import screen_pin, android_bond
 
 DIR = Path(__file__).resolve().parent
@@ -39,6 +40,7 @@ fi
 bluetoothctl pairable on >/dev/null
 rc=0
 timeout -k 3s 165s "$p" --mode pair-power || rc=$?
+printf 'REMOTE_EXIT=%s\n' "$rc"
 bluetoothctl pairable off >/dev/null
 exit "$rc"
 '''
@@ -69,14 +71,20 @@ def hid_info(since):
     return keep
 
 
-def real_power_off(timeout=25):
-    """Confirma el apagado solo por fallo de transporte ADB sostenido.
+def real_power_off(timeout=25, disconnect_seen=False, pressed_at=None):
+    """Require a healthy preflight, post-press HCI disconnect, and sustained ADB loss.
 
-    Un timeout del propio comando es ambiguo, no evidencia de apagado.
+    ADB transport loss alone is not evidence that Power changed the projector state.
     """
-    deadline = time.time() + timeout
+    if not can_confirm_power_off(disconnect_seen, pressed_at):
+        say('APAGADO_AMBIGUO: falta correlación HCI posterior a Power')
+        return False
+    deadline = time.monotonic() + timeout
     failures = 0
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
+        if time.monotonic() - pressed_at < 1.5:
+            time.sleep(0.25)
+            continue
         try:
             r = lab.run([*lab.ADB, 'shell', 'true'], timeout=4)
         except sp.TimeoutExpired:
@@ -96,10 +104,15 @@ def real_power_off(timeout=25):
 
 def attempt_once():
     """Devuelve ('confirmado' | 'reintentable' | 'ambiguo', detalle)."""
+    # Positive control: ADB must be responsive before any Power signal.
+    lab.run([*lab.ADB, 'shell', 'true'], timeout=4, check=True)
     since = lab.run([*lab.ADB, 'shell', 'date', '+%m-%d_%H:%M:%S'], check=True).stdout.decode().strip().replace('_', ' ') + '.000'
     temporary = ''
     proc = None
-    emitted = subscribed = dropped = False
+    emitted = pressed = subscribed = dropped = disconnect_after_press = False
+    pressed_at = None
+    events = []
+    remote_exit = None
     try:
         lab.run([*lab.ADDON, 'ha os import'], timeout=12, check=True)
         for _ in range(12):
@@ -121,8 +134,21 @@ def attempt_once():
                         stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT)
         for raw in proc.stdout:
             line = raw.decode(errors='replace').strip()
-            if line.startswith(SHOW) and 'opcode=0x0' not in line:
+            if line.startswith(SHOW):
                 say(line)
+            if line.startswith(('POWER_', 'REMOTE_EXIT=', 'LINK ')):
+                events.append(line)
+            if line.startswith('REMOTE_EXIT='):
+                try:
+                    remote_exit = int(line.partition('=')[2])
+                except ValueError:
+                    remote_exit = None
+            if line.startswith('POWER_PRESS_ACCEPTED'):
+                pressed = True
+                if pressed_at is None:
+                    pressed_at = time.monotonic()
+            if pressed and line.startswith('LINK ') and ('DISCONNECTED' in line or 'MGMT_DISCONNECT' in line):
+                disconnect_after_press = True
             if line == 'LOCAL_PASSKEY_REQUIRED':
                 pin = screen_pin()
                 if pin is not None:
@@ -139,7 +165,9 @@ def attempt_once():
                 emitted = True
             if line == 'POWER_LINK_DROPPED_BEFORE_SEND':
                 dropped = True
-        say('AGENTE_SALIDA=' + str(proc.wait(timeout=10)))
+        agent_exit = proc.wait(timeout=10)
+        say(f'AGENTE_SALIDA={agent_exit} REMOTE_EXIT={remote_exit}')
+
     finally:
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -160,22 +188,16 @@ def attempt_once():
         say('ANDROID ' + row)
     say('ANDROID_BONDED=' + str(android_bond(since)))
     say('SUSCRITO=' + str(subscribed) + ' POWER_ENVIADO=' + str(emitted) + ' ENLACE_CAIDO=' + str(dropped))
-    if not emitted:
-        # Nunca se llegó a pulsar nada (sin suscripción o el enlace cayó
-        # antes de enviar): repetir el ciclo completo es seguro, Power
-        # nunca salió de la Pi.
-        return 'reintentable', 'no se envió ninguna pulsación'
-    confirmed = real_power_off()
+    outcome = classify_attempt(events, remote_exit if remote_exit is not None else 255)
+    if not pressed:
+        if outcome == 'retryable':
+            return 'reintentable', 'Go terminó antes de emitir Power: ' + ','.join(events)
+        return 'ambiguo', f'resultado remoto no concluyente (agente={agent_exit}, remoto={remote_exit})'
+    confirmed = real_power_off(disconnect_seen=disconnect_after_press, pressed_at=pressed_at)
     say('APAGADO_REAL_CONFIRMADO=' + str(confirmed))
     if confirmed:
-        return 'confirmado', 'apagado real verificado por pérdida de ADB'
-    # Se pulsó Power, pero no se pudo confirmar el apagado. Repetir el ciclo
-    # aquí sería peligroso: Power es una tecla de alternancia (toggle). Si
-    # el proyector SÍ se apagó y simplemente no lo detectamos a tiempo,
-    # una segunda pulsación automática lo encendería de nuevo sin que nadie
-    # lo pidiera. Mejor parar y que la persona decida con la pantalla real
-    # delante, en vez de arriesgar un encendido no solicitado.
-    return 'ambiguo', 'Power se envió pero no se pudo confirmar el apagado'
+        return 'confirmado', 'apagado real verificado por pérdida sostenida de ADB'
+    return 'ambiguo', 'se aceptó la pulsación de Power, pero no se confirmó el apagado'
 
 
 def main():
@@ -183,6 +205,9 @@ def main():
     if power() != 'Awake':
         raise RuntimeError('El proyector no está despierto.')
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        if power() != 'Awake':
+            say('ESTADO_NO_AWAKE: paro sin repetir Power')
+            return 5
         say(f'=== INTENTO {attempt}/{MAX_ATTEMPTS} ===')
         result, detail = attempt_once()
         if result == 'confirmado':

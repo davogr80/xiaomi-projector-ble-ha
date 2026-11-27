@@ -39,6 +39,21 @@ func TestArrowGate(t *testing.T) {
 	}
 }
 
+func TestKeyboardReportTracksAcceptedPressEvenWhenReleaseFails(t *testing.T) {
+	calls := 0
+	accepted := false
+	err := keyboardReportTracked(0x66, func(report []byte) error {
+		calls++
+		if calls == 2 {
+			return errors.New("release failed")
+		}
+		return nil
+	}, func() {}, func() { accepted = true })
+	if !accepted || calls != 2 || err == nil {
+		t.Fatalf("partial press not tracked: accepted=%v calls=%d err=%v", accepted, calls, err)
+	}
+}
+
 func TestArrowReports(t *testing.T) {
 	for _, failPress := range []bool{false, true} {
 		var got [][]byte

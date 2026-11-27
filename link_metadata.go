@@ -4,8 +4,21 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"sync"
 	"sync/atomic"
 )
+
+// linkState is an immutable, coherent view of the observed connection.
+type linkState struct {
+	handle     uint16
+	tracked    bool
+	generation uint64
+	monitorOK  bool
+}
+
+func linkOK(s linkState, subGen uint64, subscribed bool) bool {
+	return subscribed && s.monitorOK && s.tracked && s.generation == subGen
+}
 
 // The HCI monitor channel also carries authentication packets. Return only
 // metadata for connection and disconnection events associated with this peer.
@@ -17,13 +30,23 @@ import (
 // listening to anymore (reason 0x08 twice during the pre-send wait, then
 // POWER_SIGNAL_EMITTED regardless).
 type linkObserver struct {
-	peer       [6]byte
-	handle     uint16
-	tracked    bool
-	generation atomic.Uint64
+	mu            sync.Mutex
+	peer          [6]byte
+	handle        uint16
+	tracked       bool
+	generation    atomic.Uint64
+	monitorFailed atomic.Bool
+}
+
+func (d *linkObserver) snapshot() linkState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return linkState{handle: d.handle, tracked: d.tracked, generation: d.generation.Load(), monitorOK: !d.monitorFailed.Load()}
 }
 
 func (d *linkObserver) accept(b []byte) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if len(b) < 6 || binary.LittleEndian.Uint16(b[2:4]) != 0 || int(binary.LittleEndian.Uint16(b[4:6])) != len(b)-6 {
 		return ""
 	}

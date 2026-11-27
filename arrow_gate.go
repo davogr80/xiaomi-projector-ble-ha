@@ -11,7 +11,15 @@ func arrowRight(emit func([]byte) error, wait func()) error {
 }
 
 func keyboardReport(usage byte, emit func([]byte) error, wait func()) error {
+	return keyboardReportTracked(usage, emit, wait, nil)
+}
+
+func keyboardReportTracked(usage byte, emit func([]byte) error, wait func(), pressAccepted func()) error {
 	press := emit([]byte{0, 0, usage, 0, 0, 0, 0, 0})
+	if press == nil && pressAccepted != nil {
+		pressAccepted()
+	}
 	wait()
-	return errors.Join(press, emit(make([]byte, 8)))
+	release := emit(make([]byte, 8))
+	return errors.Join(press, release)
 }

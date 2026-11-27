@@ -139,3 +139,29 @@ Hipótesis de por qué empeoró respecto al intento anterior (donde al menos com
 Comprobación clave: en ese momento Android ya había soltado el vínculo por su cuenta (`state=0` en `dumpsys bluetooth_manager`), mientras BlueZ en la Pi seguía marcándolo vinculado — la misma asimetría observada desde el inicio del proyecto. Se limpió el lado de la Pi, se repitió el ciclo completo de alta (éxito total, los ocho botones funcionaron) y, con el vínculo confirmado fresco en **ambos** lados, se repitió de inmediato la prueba de reconexión sin PIN: **mismo resultado exacto**, bucle de conectar/desconectar durante toda la ventana, sin suscripción.
 
 Esto descarta la hipótesis de la caché sucia por los experimentos de Home. El problema es estructural: Android solo acepta la conexión GATT/HOGP de este periférico cuando la pantalla «Añadir mando» está abierta dirigiendo activamente el proceso; una reconexión espontánea en segundo plano se rechaza siempre con `reason=0x13`, sin importar cuán limpio esté el vínculo. Vínculo y proyector quedaron intactos. Cierre definitivo de esta vía; vía no explorada para otra sesión: abrir «Añadir mando» por ADB *antes* de anunciar en una reconexión (no después, que es lo que causó el bucle en un intento anterior).
+
+## Endurecimiento P0 del camino Power — segunda pasada, 27/11/2026 (sin hardware)
+
+Continuación de la revisión estática anterior, **sin prueba física**: no se anunció, no se emparejó, no se envió ninguna tecla y no se tocó el proyector ni el mando original. Todo lo de abajo es código y pruebas offline.
+
+- **Lectura coherente del enlace.** `linkObserver` pasa a exponer `snapshot()`, que toma `handle`, `tracked`, `generation` y `monitorOK` bajo el mismo mutex. Antes `tracked` y `generation` se leían por separado y podían provenir de instantes distintos. `linkOK()` exige las cuatro condiciones a la vez: suscripción vigente, monitor vivo, enlace seguido y generación idéntica a la capturada al suscribirse. Los tres puntos de envío (Power, secuencia de teclas y comprobación previa por tecla) usan ya esa única puerta.
+- **Monitor HCI a prueba de fallos.** El bucle pasa de `read()` bloqueante a `poll()`; `POLLERR`/`POLLHUP`/`POLLNVAL`, error de `poll` o error de lectura marcan `monitorFailed` y emiten `HCI_MONITOR_FAILED`. Un monitor muerto ya no puede aparentar un enlace sano: `linkOK()` falla en cerrado y no se emite nada.
+- **Pulsación aceptada, no solo intentada.** `keyboardReportTracked` invoca un callback únicamente cuando la emisión de la pulsación devuelve `nil`; el agente imprime `POWER_PRESS_ACCEPTED gen=N` antes de soltar. Un fallo al soltar no borra el hecho de que la pulsación salió (cubierto por test). `POWER_PRESS_ATTEMPTED` sigue imprimiéndose antes del envío, pero por sí solo nunca se interpreta como éxito.
+- **Secuencia de teclas más estricta.** Se elimina `BACK` (candidato `0x29` no verificado) de la secuencia automática. Un cambio de enlace o la pérdida de suscripción ahora `return` en vez de `break`, y el primer error de emisión detiene la secuencia en lugar de continuar con la siguiente tecla.
+- **Clasificación pura y testeable.** Nuevo `power_outcome.py`, sin dependencias de dispositivo: `classify_attempt()` solo devuelve `retryable` si el remoto terminó con código 0 **y** hay un aborto explícito previo a la pulsación (`POWER_PROBE_NO_SUBSCRIPTION`, `POWER_PROBE_LINK_DOWN`, `POWER_LINK_DROPPED_BEFORE_SEND`). Cualquier marca de pulsación, `POWER_SIGNAL_EMITTED`, un código de salida distinto de cero o un estado desconocido se clasifican como `ambiguous`/`error`; nunca como apagado.
+- **Confirmación de apagado con dos señales.** `real_power_off()` exige ahora un `DISCONNECTED`/`MGMT_DISCONNECT` HCI **posterior** a la pulsación (`can_confirm_power_off`) además de la pérdida sostenida de ADB (dos fallos consecutivos, con 1,5 s de gracia tras la pulsación). La pérdida de ADB sola ya no basta: un corte de red o un reinicio de adbd no demuestra que Power cambiara el estado. Si falta la correlación HCI, se declara ambiguo y no se reintenta.
+- **Control positivo y no repetir a ciegas.** Antes de cada intento se comprueba que ADB responde (`shell true`, `check=True`); si no, el lanzador termina con código 4 sin enviar nada. Entre intentos se vuelve a leer `dumpsys power`: si el proyector ya no está `Awake`, se para con `ESTADO_NO_AWAKE` (código 5). Solo se repite el ciclo cuando consta que ninguna pulsación llegó a aceptarse.
+- **Trazabilidad del remoto.** El shell remoto imprime `REMOTE_EXIT=<código>` y el lanzador lo captura junto a `AGENTE_SALIDA`; antes solo se registraba el código del agente local. Los eventos `POWER_*`, `REMOTE_EXIT=` y `LINK ` se acumulan para la clasificación final.
+
+**Verificación ejecutada (real, no descrita):**
+
+| Comprobación | Resultado |
+|---|---|
+| `GOOS=linux GOARCH=arm64 go vet ./...` | limpio (el paquete solo compila para Linux: usa `AF_BLUETOOTH`) |
+| `GOOS=linux GOARCH=arm64 go test` (binario ejecutado en Linux arm64) | 11 tests de nivel superior, todos `PASS`; repetido con `-test.count=20`, `PASS` (incluye `TestConcurrentAcceptAndSnapshot`, 10 000 operaciones concurrentes) |
+| `gofmt -l .` | sin salida |
+| `GOOS=linux GOARCH=arm64 go build` | OK, binario `pi-pair-power` generado |
+| `python3 -m unittest -v test_xiaomi_pair_power` | 8 tests, `OK` |
+| `python3 -m py_compile xiaomi_pair_power.py power_outcome.py` | OK |
+
+**Límites de esta verificación:** no se ejecutó `-race` (compilación cruzada sin cgo) y no hubo ensayo físico. `runPowerWindow` (modo `power`, no usado por el lanzador) sigue sin emitir `POWER_PRESS_ACCEPTED`; su salida se clasifica como ambigua, así que nunca puede auto-confirmar ni auto-reintentar, pero tampoco aprovecha la nueva marca. El motivo de `reason=0x08` tras emitir Power sigue sin explicar.

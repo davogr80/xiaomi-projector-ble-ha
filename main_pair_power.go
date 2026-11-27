@@ -184,7 +184,7 @@ func main() {
 			time.Sleep(duration)
 		}
 	}
-	if liveLink != nil && liveLink.tracked && *mode != "pair" && *mode != "pair-power" && *mode != "keys" && *mode != "pair-keys" {
+	if liveLink != nil && liveLink.snapshot().tracked && *mode != "pair" && *mode != "pair-power" && *mode != "keys" && *mode != "pair-keys" {
 		fmt.Println("ALREADY_CONNECTED_NO_ADVERTISING")
 		runMode()
 		return
@@ -502,7 +502,7 @@ func runPowerProbe(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *ar
 	for time.Now().Before(deadline) {
 		if r.subscribed.Load() {
 			if obs != nil {
-				subGen = obs.generation.Load()
+				subGen = obs.snapshot().generation
 			}
 			subscribed = true
 			break
@@ -513,24 +513,20 @@ func runPowerProbe(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *ar
 		fmt.Println("POWER_PROBE_NO_SUBSCRIPTION")
 		return
 	}
-	if obs == nil || !obs.tracked {
+	if obs == nil || !linkOK(obs.snapshot(), subGen, r.subscribed.Load()) {
 		fmt.Println("POWER_PROBE_LINK_DOWN")
 		return
 	}
 	fmt.Println("POWER_PROBE_SUBSCRIBED")
 	time.Sleep(1500 * time.Millisecond)
-	// The subscription must still belong to the SAME connection it was
-	// captured on: a disconnect+reconnect during the wait bumps the
-	// generation even if obs.tracked happens to read true again by the
-	// time we check, and r.subscribed (BlueZ's own flag) can likewise
-	// survive a reconnect without a fresh StartNotify. Both must match.
-	if obs == nil || !obs.tracked || obs.generation.Load() != subGen || !r.subscribed.Load() {
+	if obs == nil || !linkOK(obs.snapshot(), subGen, r.subscribed.Load()) {
 		fmt.Println("POWER_LINK_DROPPED_BEFORE_SEND")
 		return
 	}
-	err := keyboardReport(0x66, func(v []byte) error {
+	fmt.Println("POWER_PRESS_ATTEMPTED")
+	err := keyboardReportTracked(0x66, func(v []byte) error {
 		return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
-	}, func() { time.Sleep(125 * time.Millisecond) })
+	}, func() { time.Sleep(125 * time.Millisecond) }, func() { fmt.Printf("POWER_PRESS_ACCEPTED gen=%d\n", subGen) })
 	if err != nil {
 		fmt.Println("POWER_EMIT_ERROR")
 	} else {
@@ -639,12 +635,33 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 	fmt.Println("HCI_MONITOR_READY (sin carga útil)")
 	go func() {
 		b := make([]byte, 4096)
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		for {
-			n, err := unix.Read(fd, b)
+			ready, err := unix.Poll(fds, -1)
 			if err == unix.EINTR {
 				continue
 			}
 			if err != nil {
+				d.monitorFailed.Store(true)
+				fmt.Println("HCI_MONITOR_FAILED", err)
+				return
+			}
+			if ready == 0 {
+				continue
+			}
+			if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+				err := fmt.Errorf("HCI monitor poll revents=0x%x", fds[0].Revents)
+				d.monitorFailed.Store(true)
+				fmt.Println("HCI_MONITOR_FAILED", err)
+				return
+			}
+			n, err := unix.Read(fd, b)
+			if err == unix.EINTR || err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				continue
+			}
+			if err != nil {
+				d.monitorFailed.Store(true)
+				fmt.Println("HCI_MONITOR_FAILED", err)
 				return
 			}
 			if m := d.accept(b[:n]); m != "" {
@@ -667,7 +684,7 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 	for time.Now().Before(deadline) {
 		if r.subscribed.Load() {
 			if obs != nil {
-				subGen = obs.generation.Load()
+				subGen = obs.snapshot().generation
 			}
 			break
 		}
@@ -675,6 +692,10 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 	}
 	if !r.subscribed.Load() {
 		fmt.Println("KEYS_NO_SUBSCRIPTION")
+		return
+	}
+	if obs == nil || !linkOK(obs.snapshot(), subGen, r.subscribed.Load()) {
+		fmt.Println("KEYS_LINK_DOWN")
 		return
 	}
 	fmt.Println("KEYS_SUBSCRIBED")
@@ -694,25 +715,23 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 		// sujeción) para Menú, que corresponde a HID 0x65 ("Keyboard
 		// Application"), no a 0x76 ("Keyboard Menu", que mapea a KEY_PROPS).
 		{"MENU_LONG", 0x65, longPress},
-		// HID 0x29 ("Keyboard Escape"), candidato habitual a BACK en Android.
-		{"BACK", 0x29, wait},
 	} {
 		// Igual que en Power: la conexión y la suscripción deben seguir
 		// siendo las mismas de cuando se armó, justo antes de cada tecla,
 		// no solo al principio de la secuencia. Un intento por tecla.
-		if obs != nil && (!obs.tracked || obs.generation.Load() != subGen) {
+		if obs != nil && !linkOK(obs.snapshot(), subGen, r.subscribed.Load()) {
 			fmt.Println("KEYS_LINK_CHANGED_STOPPING")
-			break
+			return
 		}
 		if !r.subscribed.Load() {
 			fmt.Println("KEYS_UNSUBSCRIBED_STOPPING")
-			break
+			return
 		}
 		if err := keyboardReport(k.usage, emit, k.wait); err != nil {
 			fmt.Println("KEY_EMIT_ERROR", k.name)
-		} else {
-			fmt.Println("KEY_SENT", k.name)
+			return
 		}
+		fmt.Println("KEY_SENT", k.name)
 		time.Sleep(900 * time.Millisecond)
 	}
 	fmt.Println("KEYS_DONE")
