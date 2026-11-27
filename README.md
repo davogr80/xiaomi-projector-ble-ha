@@ -2,6 +2,25 @@
 
 Experimento con Raspberry Pi 5, HAOS / BlueZ y Xiaomi MiProjLAS2 (Android 6.0.1). La Pi usa **su propia dirección Bluetooth y el código que muestra el Xiaomi**. El mando físico se conserva. Solo para equipos propios y una ventana de prueba acordada; no ejecutar sobre una pareja que ya funciona.
 
+## Estado a 2026-11-28 (ver `docs/daemon.md` §7 para la cronología y la evidencia completa)
+
+**Resuelto, verificado en vivo:**
+- Causa raíz del rechazo de emparejamiento (SMP Pairing Failed en bucle): el daemon cerraba la ventana de alta dando por bueno un bond preexistente sin confirmar que ESE intento concreto completó. Corregido en `f7fe9d3` (rama `fix/commission-asymmetric-bond`).
+- Causa raíz del corte `LOCAL_DISCONNECT_COMMAND 0x13` ~3.3 s después de quedar listo para teclas: carrera contra el timeout fijo de 30 s de BlueZ (`src/shared/att.c` `ATT_TIMEOUT_INTERVAL`, no configurable) sobre una indicación `Service Changed` que BlueZ reenvía si existe un vínculo "fantasma" (CCC persistido) de un intento anterior. **Solución probada:** borrar ese vínculo fantasma en la Pi (`bluetoothctl remove <mac_xiaomi>`) y repetir el alta manual una vez. Tras esto el enlace aguantó >2 min estable y entregó una tecla real (`POST /key` con `press_accepted/release_accepted: true`).
+- No es un bug del código del daemon en ninguno de los dos casos: confirmado con lectura de código propio + fuente de BlueZ 5.85 + dos revisiones independientes (incluida una de Codex).
+
+**PENDIENTE — bloqueante para el uso real, sin solución todavía:**
+- **El vínculo BLE no sobrevive a un reinicio real del proyector.** Verificado en vivo (`docs/daemon.md` §7.9): tras apagar/encender el proyector con los scripts normales de Home Assistant, Android vuelve a `BOND_NONE` y reintenta `createBond` en bucle sin éxito, mientras la Pi sigue creyendo `Bonded: yes`. Es un vínculo asimétrico nuevo, de la misma familia que el ya resuelto, pero disparado por el **reinicio del proyector**, no por el emparejamiento. No se ha intentado ningún fix todavía — haría falta investigar si Android pierde la clave de verdad en cada arranque en frío (comportamiento del propio Android/firmware Xiaomi) o si hay algo recuperable sin repetir el pairing completo.
+- Sin esta pieza, el "segundo mando" solo sobrevive mientras el proyector no se apague — **no es apto para uso diario tal cual**.
+- No existe integración de Home Assistant: el daemon sigue siendo un binario/proceso transitorio lanzado a mano por SSH (`systemd-run --unit=hogpd-test`), nunca una unidad systemd instalada ni un add-on. Ese es el siguiente paso una vez resuelta la persistencia tras reinicio.
+- `go test -race` nunca se ha podido ejecutar en la Pi (requiere runtime Linux arm64 con cgo, no disponible en el Mac de desarrollo); queda pendiente para cuando haya acceso directo a la Pi para desarrollo (no solo SSH temporal de prueba).
+
+**Siguiente sesión, en orden:**
+1. Diagnosticar por qué Android pierde el bond en cada reinicio del proyector (con `bluetoothd -d` + logcat de Android durante el ciclo de apagado/encendido, igual que se hizo para los dos problemas anteriores).
+2. Si hay fix de código posible, implementarlo con la misma disciplina (verificación offline completa antes de cualquier commit, prueba en vivo de apagar→encender→reconexión automática→tecla).
+3. Si no es arreglable (ej. comportamiento irreversible del lado Android), diseñar una recuperación automática aceptable (ventana de re-alta acotada y NO permanente tras detectar bond perdido, sin agente de pairing siempre activo — siguiendo la restricción original del usuario).
+4. Convertir el prototipo en integración real de Home Assistant (unidad systemd persistente o add-on), solo después de resolver el punto 1.
+
 **Resultado en el equipo real:** Android recibió `KEY_RIGHT` (pulsación y liberación) por BLE. En otra prueba, sin teclas, el Xiaomi leyó PnP ID, pero Android informó VID/PID a cero. La Pi inició el primer cierre HCI; tras una reconexión breve Android retiró el vínculo, mientras BlueZ lo conservó. El motivo del primer cierre aún no se conoce. Ver [bitácora técnica](docs/field-notes.md) para la cronología, las pruebas fallidas y los límites de la evidencia.
 
 ## Compilar
