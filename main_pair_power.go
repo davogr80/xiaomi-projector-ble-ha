@@ -665,14 +665,20 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 		return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
 	}
 	wait := func() { time.Sleep(200 * time.Millisecond) }
+	longPress := func() { time.Sleep(1500 * time.Millisecond) }
 	for _, k := range []struct {
 		name  string
 		usage byte
+		wait  func()
 	}{
-		{"RIGHT", 0x4f}, {"LEFT", 0x50}, {"DOWN", 0x51}, {"UP", 0x52}, {"SELECT", 0x28},
-		{"VOL_UP", 0x80}, {"VOL_DOWN", 0x81},
+		{"RIGHT", 0x4f, wait}, {"LEFT", 0x50, wait}, {"DOWN", 0x51, wait}, {"UP", 0x52, wait},
+		{"SELECT", 0x28, wait}, {"VOL_UP", 0x80, wait}, {"VOL_DOWN", 0x81, wait},
+		// En el mando original, Menú necesita mantenerse pulsado 1-2 s;
+		// probamos lo mismo (usage 0x76, "Keyboard Menu") por el mismo canal
+		// ya verificado, sin tocar el mapa HID ni añadir nada nuevo.
+		{"MENU_LONG", 0x76, longPress},
 	} {
-		if err := keyboardReport(k.usage, emit, wait); err != nil {
+		if err := keyboardReport(k.usage, emit, k.wait); err != nil {
 			fmt.Println("KEY_EMIT_ERROR", k.name)
 		} else {
 			fmt.Println("KEY_SENT", k.name)
