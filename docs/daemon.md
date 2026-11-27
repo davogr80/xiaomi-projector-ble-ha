@@ -325,6 +325,197 @@ comportamiento de seguridad correcto, pero el anuncio perpetuo con
 `Bonded=yes` en el Pi cuesta batería y logs; frenarlo tras N intentos SMP
 fallidos queda como propuesta, no como código.
 
+### 7.4 Prueba en vivo del fix (2026-11-27 23:28–23:34)
+
+Binario del commit `f7fe9d3` (`sha256 afa059c1…637d`) ejecutado en el host
+como unidad transitoria `hogpd-test` con `--commission
+--commission-window=3m`. La UI de alta se abrió por ADB (una sola vez,
+`am start -W -a com.xiaomi.mitv.settings.ADD_REMOTE` →
+`.bluetooth.AddRemoteActivity`, componente resuelto con `pm dump`); sin tocar
+Power, botones ni el mando original. El passkey se leyó de la pantalla y se
+entregó por el FIFO 0600 (nunca en logs ni en argv).
+
+Evidencia Android (`logcat -s BondStateMachine`, peer del Pi):
+
+```
+23:28:55.889 createBond BondState is:10
+23:28:55.901 OldState: 10 NewState: 11
+23:28:57.743 sspRequestCallback ... pairingVariant 3 passkey
+23:29:14.823 OldState: 11 NewState: 12   (BOND_BONDED, primer caso observado)
+23:29:47.706 bondStateChangeCallback Status: 0 newState: 0
+23:29:47.709 OldState: 12 NewState: 10   (bond eliminado)
+```
+
+Evidencia daemon:
+
+```
+HOGPD_PASSKEY_REQUIRED timeout_seconds=60
+HOGPD_PASSKEY_SUBMITTED
+HOGPD_HOGP_SUBSCRIBED / HOGPD_READY_FOR_KEYS
+LOCAL_DISCONNECT_COMMAND handle=0x0040 reason=0x13
+DISCONNECTED handle=0x0040 reason=0x16
+HOGPD_COMMISSION_END reason=timeout bonded=true
+```
+
+Qué demuestra: el fix cumple su objetivo — Android llega a `BOND_BONDED` y la
+ventana ya no se cierra con el bond previo del Pi (termina por plazo). Qué no
+Qué no demuestra: el vínculo no perdura; el host corta el enlace 3.353 s
+después de la última confirmación ATT de Android (`opcode=0x1e`, no de
+`READY_FOR_KEYS`, que es anterior) y Android borra el bond 0.7 s más tarde. La
+causa del `LOCAL_DISCONNECT_COMMAND 0x13` se analiza en §7.5 y no está en el
+daemon.
+
+Criterio de éxito corregido: `NewState: 12` **y** que siga siendo 12 al menos
+60 s después (sin `12→10`), `/state bonded=true`, y ninguna
+`SMP Pairing Request` nueva tras cerrar la ventana. Solo `NewState: 12` no
+basta.
+
+### 7.5 Quién emite el `LOCAL_DISCONNECT_COMMAND reason=0x13` (2026-11-27)
+
+Pregunta: ¿lo emite el daemon (cierre de la ventana de alta, timeout de fase,
+watchdog, carrera con `StartNotify`) o BlueZ? Respuesta con evidencia de
+código y de fuente: **lo emite `bluetoothd`, no el daemon**, y el disparador
+más probable es el temporizador ATT de 30 s sobre una indicación que Android
+confirma tarde (~30 s). La ventana de alta queda descartada como causa.
+
+**1. El daemon no tiene ninguna ruta de desconexión.** Enumeración exhaustiva
+de sus escrituras a BlueZ/MGMT (grep de `.Call(` y de `request(fd,…)` en todo
+el paquete, sin tests):
+
+| Llamada | Fichero:línea | ¿Puede tirar el enlace? |
+|---|---|---|
+| `AgentManager1.RegisterAgent` / `RequestDefaultAgent` / `UnregisterAgent` | `daemon_commission.go:239,243,359,385` | No: solo el agente SMP |
+| `Properties.Set Adapter1.Pairable` | `daemon_commission.go:266` | No: propiedad del adaptador |
+| `GattManager1.RegisterApplication` / `UnregisterApplication` | `hogpd.go:190,204` | Indirecto, ver punto 4 |
+| MGMT `0x003f` (Remove Advertising), `0x0054`/`0x0055` (Add Ext Advertising Params/Data) | `hogpd.go:305,315,320,328` | No: publicidad, no enlace |
+
+No existe `Device1.Disconnect`, ni `RemoveDevice`, ni MGMT `0x0014`
+(«Disconnect», `doc/mgmt-protocol.rst:899`), ni un `HCI_Disconnect` propio.
+`0x003f` es «Remove Advertising» (`doc/mgmt-protocol.rst:2867`), no una
+desconexión. El único camino que sí imprime algo al final de la ventana es
+`finishCommission` (`daemon_commission.go:342-372`): desregistra el agente,
+restaura `Pairable` y borra el FIFO.
+
+**2. La ventana de alta no puede ser la causa, por orden de eventos.** En la
+corrida de 23:29 el log muestra `LOCAL_DISCONNECT_COMMAND` → `DISCONNECTED` y
+**después** `HOGPD_COMMISSION_END`. `commissionCheck` corre en el tick de 1 s
+(`daemon_monitor.go:110`) y `finishCommission` imprime en la misma llamada, así
+que si el cierre de ventana hubiera disparado el corte, `COMMISSION_END`
+aparecería antes, no después.
+
+**3. `reason=0x13` no significa «lo cortó el otro extremo».** Cuando se cierra
+localmente el último canal L2CAP, el kernel fija
+`conn->disc_reason = HCI_ERROR_REMOTE_USER_TERM` (0x13) antes de mandar el
+`HCI_Disconnect` (`net/bluetooth/l2cap_core.c:588,7895,8293`, v6.6), y el
+controlador reporta luego `0x16` (terminado por el host local). Es decir: un
+corte **local** siempre viaja con razón 0x13. La razón no atribuye el extremo;
+la línea `DISCONNECTED … reason=0x16` sí atribuye el corte al host local.
+
+**4. Los únicos cortes locales de BlueZ son violaciones del protocolo ATT, y
+todas dejan esta misma firma.** En BlueZ 5.86 `src/shared/att.c` hay cuatro
+puntos que llaman `io_shutdown(chan->io)` (corte local inmediato → el kernel
+manda `HCI_Disconnect` con `disc_reason` 0x13 → el controlador reporta `0x16`,
+exactamente lo observado):
+
+| Línea | Condición | Efecto |
+|---|---|---|
+| 474-506 `timeout_cb` | 30 s sin respuesta a un `pending_req` **o** a un `pending_ind` (`ATT_TIMEOUT_INTERVAL 30000`, línea 32) | cierra el bearer |
+| 830-838 | llega una *respuesta* ATT sin petición pendiente | cierra el bearer |
+| 886-895 `handle_conf` | llega una *confirmación* `0x1E` sin indicación pendiente (o PDU inválida) | cierra el bearer |
+| 1077-1085 | llega una petición con otra petición ya en curso | cierra el bearer |
+
+Ninguno de los cuatro es un temporizador del daemon. `passkeyWait` solo vive
+dentro de `RequestPasskey` y ya había terminado; no hay ningún otro
+`time.After`/deadline de enlace en el paquete.
+
+**5. Qué encaja con los tiempos reales de la corrida de 23:29.** Timestamps del
+monitor (`daemon-final.log`):
+
+```
+23:29:43.555  ATT direction=RX handle=0x0040 opcode=0x1e   (confirmación de Android)
+23:29:46.908  LOCAL_DISCONNECT_COMMAND handle=0x0040 reason=0x13   (+3.353 s)
+23:29:46.976  DISCONNECTED handle=0x0040 reason=0x16               (+68 ms)
+23:29:47.7    Android: 12 → 10 (borra el bond)
+```
+
+Dos lecturas compatibles con la tabla anterior, y **solo una** de ellas es un
+timeout de 30 s:
+
+- **Timeout de 30 s sobre una operación enviada por BlueZ hacia las 23:29:16.9**
+  (justo el instante de la suscripción/servicio, ~2 s después del bond). En
+  `att.c` una petición (`pending_req`) y una indicación (`pending_ind`) pueden
+  estar pendientes a la vez y tienen temporizadores independientes, así que la
+  confirmación de las 43.555 s pudo cancelar el de la indicación mientras el de
+  la petición seguía vivo y venció a los 46.9 s. Encaja al milisegundo con el
+  patrón 28-33 s de las corridas 13:47/13:57/14:54/18:35.
+- **Confirmación inesperada o respuesta inesperada** (líneas 838/895). Encaja
+  con el hueco de 3.35 s solo si el PDU culpable no es el `0x1e` registrado,
+  porque esas dos rutas son inmediatas.
+
+La confirmación de Android a las 43.555 s también deja un hecho propio: llega
+**26-30 s tarde** (en el ensayo ATT instrumentado, 29,954 s). Android es lento
+confirmando indicaciones en este proyector; cualquier operación pendiente que
+dependa de su respuesta vive al filo del límite de BlueZ.
+
+Quién origina la operación pendiente: del lado del daemon, la única escritura
+relevante es `GattManager1.RegisterApplication`, que hace que `bluetoothd`
+restaure el CCC de *Service Changed* de cada dispositivo vinculado y notifique
+`0x0001–0xFFFF` (`src/gatt-database.c:4278-4305`;
+`gatt_db_service_added`, 1587-1593; envío como indicación en
+`send_notification_to_device`, 1413-1508). Si el peer ya estaba conectado al
+registrar, esa indicación sale inmediatamente. No queda excluido que la
+operación pendiente sea una petición del propio `bluetoothd` como cliente GATT
+(caché de servicios) o el CCC del informe `2A4D` en modo indicación: el
+`opcode`/`attr` exacto no se conservó en el informe.
+
+**6. Prueba discriminante que falta (una sola sesión, solo lectura):**
+
+```sh
+# 1. El monitor ya registra opcode y attr de cada operación ATT del peer:
+grep -nE "opcode=0x(08|0a|10|12|1d)" /mnt/data/hogpd-live-20261127/daemon.log | tail -20
+#    ¿hay una petición TX (0x08/0x0a/0x10) sin respuesta ~30 s antes del corte?
+# 2. bluetoothd con debug nombra la rama exacta que cerró el bearer:
+journalctl -u bluetooth --since "2026-11-27 23:29:10" --until "2026-11-27 23:30:05"
+#    "Operation timed out: 0x.."        -> timeout de 30 s (att.c:474)
+#    "Received unexpected ATT response"  -> att.c:830
+#    "Received unexpected/invalid ATT confirmation" -> att.c:886
+# 3. CCC efectivo del informe y de Service Changed (solo lectura):
+ls -l /var/lib/bluetooth/*/*/attributes 2>/dev/null
+```
+
+- Si el log de bluetoothd dice `Operation timed out: 0x1d` sobre `0x2A05`: el
+  disparador es el registro de la app con el peer conectado; la mitigación es
+  no registrar en ese momento (o aceptar el corte como límite de BlueZ 5.86).
+- Si dice `Operation timed out` con opcode de petición (`0x08`/`0x0a`/`0x10`):
+  el pendiente es una lectura de `bluetoothd` que Android no contesta; la
+  mitigación no está en este repositorio y hay que decidirla con esa traza.
+- Si dice `unexpected ... confirmation`: el `0x1e` de Android llegó cuando
+  BlueZ ya no esperaba indicación; investigar el desfase de CCC.
+- Si no aparece ninguna de las tres y el corte coincide con
+  `HOGPD_COMMISSION_END`: entonces sí hay que revisar el cierre de ventana.
+
+**No se modificó código.** El corte lo ejecuta `bluetoothd` dentro de `att.c`;
+ninguna mitigación del daemon tiene causalidad demostrada y las tres candidatas
+(orden estable de handles, momento del `RegisterApplication`, `Flags` del
+informe) cambian el perfil físico verificado. Se dejan como ensayos, con la
+traza de arriba como puerta de entrada.
+
+**Verificación offline ejecutada en esta sesión (sin cambios de código):**
+
+```
+GOOS=linux GOARCH=arm64 go vet ./...      # limpio
+GOOS=linux GOARCH=arm64 go test -c        # compila
+GOOS=linux GOARCH=arm64 go build          # binario aarch64
+gofmt -l .                                # vacío
+git diff --check                          # limpio
+```
+
+`go test -race` no se pudo ejecutar: `-race` exige cgo y no hay runtime Linux
+arm64 local (el puerto 22222 del host está cerrado y no quedan claves
+temporales), así que queda pendiente en la próxima sesión con acceso. `go test`
+en macOS no aplica: el paquete usa `unix.AF_BLUETOOTH`/`SockaddrHCI` solo Linux.
+
+
 ## 8. Integración HA: fase separada
 
 No está lista ni demostrada. La API escucha en loopback **del host**; el
