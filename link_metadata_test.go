@@ -65,3 +65,43 @@ func TestDiagnosticMetadata(t *testing.T) {
 		t.Fatalf("non-peer MGMT reported: %q", got)
 	}
 }
+
+func TestSubscriptionAttributeIndex(t *testing.T) {
+	// A real CCCD write (RX opcode 0x12, 2-byte handle, 2-byte attribute,
+	// 2-byte value) is 13 bytes of ATT payload: 4 (ACL/L2CAP headers already
+	// stripped by the mk() helper below leaves handle+flags+len+opcode+attr+
+	// value). The attribute must be read from the correct offset, not from
+	// bytes that belong to the CCCD value or don't exist in a short frame.
+	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}, handle: 0x40, tracked: true}
+	mk := func(kind byte, data ...byte) []byte {
+		return append([]byte{kind, 0, 0, 0, byte(len(data)), 0}, data...)
+	}
+	// flags(2) acl_len(2)=9 l2cap_len(2)=5 cid(2)=4 opcode(1)=0x12 attr(2)=0x0008 value(2)=0x0001
+	write := mk(5, 0x40, 0x20, 9, 0, 5, 0, 4, 0, 0x12, 0x08, 0x00, 0x01, 0x00)
+	got := d.accept(write)
+	if got != "ATC_SUB_WRITE handle=0x0040 attr=0x0008" {
+		t.Fatalf("subscription attribute misread: %q", got)
+	}
+}
+
+func TestGenerationIncrementsOnEachConnect(t *testing.T) {
+	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}}
+	mk := func(op byte, payload ...byte) []byte {
+		return append([]byte{op, 0, 0, 0, byte(len(payload)), 0}, payload...)
+	}
+	connect := mk(3, 0x3e, 19, 1, 0, 0x40, 0, 1, 0, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0)
+	d.accept(connect)
+	first := d.generation.Load()
+	if first == 0 {
+		t.Fatalf("generation did not advance on first connect")
+	}
+	disconnect := mk(3, 5, 4, 0, 0x40, 0, 0x13)
+	d.accept(disconnect)
+	if d.tracked {
+		t.Fatalf("tracked must clear on disconnect")
+	}
+	d.accept(connect)
+	if d.generation.Load() == first {
+		t.Fatalf("generation did not advance on reconnect: stale subscriptions from the first connection would be trusted")
+	}
+}

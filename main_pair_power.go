@@ -497,9 +497,13 @@ func runPowerWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *a
 func runPowerProbe(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, obs *linkObserver, duration time.Duration, wait time.Duration) {
 	start := time.Now()
 	deadline := start.Add(wait)
+	var subGen uint64
 	subscribed := false
 	for time.Now().Before(deadline) {
-		if r.subscribed.Load() || (obs != nil && obs.subscribed.Load()) {
+		if r.subscribed.Load() {
+			if obs != nil {
+				subGen = obs.generation.Load()
+			}
 			subscribed = true
 			break
 		}
@@ -515,7 +519,12 @@ func runPowerProbe(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *ar
 	}
 	fmt.Println("POWER_PROBE_SUBSCRIBED")
 	time.Sleep(1500 * time.Millisecond)
-	if obs == nil || !obs.tracked {
+	// The subscription must still belong to the SAME connection it was
+	// captured on: a disconnect+reconnect during the wait bumps the
+	// generation even if obs.tracked happens to read true again by the
+	// time we check, and r.subscribed (BlueZ's own flag) can likewise
+	// survive a reconnect without a fresh StartNotify. Both must match.
+	if obs == nil || !obs.tracked || obs.generation.Load() != subGen || !r.subscribed.Load() {
 		fmt.Println("POWER_LINK_DROPPED_BEFORE_SEND")
 		return
 	}
@@ -653,14 +662,18 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 // derecha, izquierda, abajo, arriba y aceptar, cada una pulsada y soltada con
 // una pausa. No envía Power ni ninguna tecla con efecto irreversible.
 func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkObserver, duration, subWait time.Duration) {
+	var subGen uint64
 	deadline := time.Now().Add(subWait)
 	for time.Now().Before(deadline) {
-		if r.subscribed.Load() || (obs != nil && obs.subscribed.Load()) {
+		if r.subscribed.Load() {
+			if obs != nil {
+				subGen = obs.generation.Load()
+			}
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if !r.subscribed.Load() && (obs == nil || !obs.subscribed.Load()) {
+	if !r.subscribed.Load() {
 		fmt.Println("KEYS_NO_SUBSCRIPTION")
 		return
 	}
@@ -684,6 +697,17 @@ func runKeysWindow(c *dbus.Conn, ch dbus.ObjectPath, r *arrowReport, obs *linkOb
 		// HID 0x29 ("Keyboard Escape"), candidato habitual a BACK en Android.
 		{"BACK", 0x29, wait},
 	} {
+		// Igual que en Power: la conexión y la suscripción deben seguir
+		// siendo las mismas de cuando se armó, justo antes de cada tecla,
+		// no solo al principio de la secuencia. Un intento por tecla.
+		if obs != nil && (!obs.tracked || obs.generation.Load() != subGen) {
+			fmt.Println("KEYS_LINK_CHANGED_STOPPING")
+			break
+		}
+		if !r.subscribed.Load() {
+			fmt.Println("KEYS_UNSUBSCRIBED_STOPPING")
+			break
+		}
 		if err := keyboardReport(k.usage, emit, k.wait); err != nil {
 			fmt.Println("KEY_EMIT_ERROR", k.name)
 		} else {

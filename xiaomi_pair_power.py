@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Alta de la Pi como segundo mando + apagado BLE en un único proceso persistente.
+"""Alta de la Pi como segundo mando + apagado BLE, con verificación y reintento.
 
 - Borra solo la entrada obsoleta del Xiaomi en la Pi (nunca el mando original).
 - Abre «Añadir mando» en el Xiaomi y lee el PIN de su pantalla por ADB:
   el PIN vive solo en memoria, no se imprime ni se guarda.
 - El agente de la Pi mantiene HID+DIS vivos mientras Android abre el mando y
   lee el PnP ID; tras la suscripción HOGP envía Power (pulsar y soltar).
+- El envío de la señal no basta: se confirma el apagado real por pérdida de
+  ADB. Solo se reintenta el ciclo completo si Power NUNCA llegó a enviarse
+  (sin suscripción o enlace caído antes de pulsar) — nunca si ya se pulsó y
+  solo falta confirmarlo, porque Power es una tecla de alternancia y repetir
+  a ciegas podría volver a encenderlo.
 """
 import re
 import shlex
 import subprocess as sp
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -19,7 +23,8 @@ import xiaomi_att_host_trial as lab
 from xiaomi_pair_local import screen_pin, android_bond
 
 DIR = Path(__file__).resolve().parent
-BINARY = DIR / 'resume-probe'
+BINARY = DIR / 'pi-pair-power'
+MAX_ATTEMPTS = 3
 RUN = '''set -eu
 p=$1
 peer=$2
@@ -52,7 +57,11 @@ def power():
 
 
 def hid_info(since):
-    out = lab.run([*lab.ADB, 'logcat', '-d', '-v', 'threadtime', '-t', since], timeout=20).stdout.decode(errors='replace')
+    try:
+        out = lab.run([*lab.ADB, 'logcat', '-d', '-v', 'threadtime', '-t', since], timeout=45).stdout.decode(errors='replace')
+    except sp.TimeoutExpired:
+        say('HID_INFO_LOGCAT_TIMEOUT (diagnóstico omitido, no afecta al apagado)')
+        return []
     keep = []
     for line in out.splitlines():
         if re.search(r'hid_info_callback|dis_gatt_c_read_dis_value_cmpl|xiaomi_rc_record_valid|virtual_unplug|btif_hh_remove_device', line):
@@ -60,14 +69,37 @@ def hid_info(since):
     return keep
 
 
-def main():
-    lab.preflight()
-    if power() != 'Awake':
-        raise RuntimeError('El proyector no está despierto.')
+def real_power_off(timeout=25):
+    """Confirma el apagado solo por fallo de transporte ADB sostenido.
+
+    Un timeout del propio comando es ambiguo, no evidencia de apagado.
+    """
+    deadline = time.time() + timeout
+    failures = 0
+    while time.time() < deadline:
+        try:
+            r = lab.run([*lab.ADB, 'shell', 'true'], timeout=4)
+        except sp.TimeoutExpired:
+            say('ADB_PROBE_TIMEOUT (no cuenta como apagado)')
+            failures = 0
+            time.sleep(1)
+            continue
+        if r.returncode != 0:
+            failures += 1
+            if failures >= 2:
+                return True
+        else:
+            failures = 0
+        time.sleep(1)
+    return False
+
+
+def attempt_once():
+    """Devuelve ('confirmado' | 'reintentable' | 'ambiguo', detalle)."""
     since = lab.run([*lab.ADB, 'shell', 'date', '+%m-%d_%H:%M:%S'], check=True).stdout.decode().strip().replace('_', ' ') + '.000'
     temporary = ''
     proc = None
-    emitted = subscribed = False
+    emitted = subscribed = dropped = False
     try:
         lab.run([*lab.ADDON, 'ha os import'], timeout=12, check=True)
         for _ in range(12):
@@ -105,6 +137,8 @@ def main():
                 subscribed = True
             if line == 'POWER_SIGNAL_EMITTED':
                 emitted = True
+            if line == 'POWER_LINK_DROPPED_BEFORE_SEND':
+                dropped = True
         say('AGENTE_SALIDA=' + str(proc.wait(timeout=10)))
     finally:
         if proc is not None and proc.poll() is None:
@@ -125,10 +159,45 @@ def main():
     for row in hid_info(since):
         say('ANDROID ' + row)
     say('ANDROID_BONDED=' + str(android_bond(since)))
-    say('SUSCRITO=' + str(subscribed) + ' POWER_ENVIADO=' + str(emitted))
-    time.sleep(3)
-    say('PROYECTOR=' + power())
-    return 0 if emitted else 3
+    say('SUSCRITO=' + str(subscribed) + ' POWER_ENVIADO=' + str(emitted) + ' ENLACE_CAIDO=' + str(dropped))
+    if not emitted:
+        # Nunca se llegó a pulsar nada (sin suscripción o el enlace cayó
+        # antes de enviar): repetir el ciclo completo es seguro, Power
+        # nunca salió de la Pi.
+        return 'reintentable', 'no se envió ninguna pulsación'
+    confirmed = real_power_off()
+    say('APAGADO_REAL_CONFIRMADO=' + str(confirmed))
+    if confirmed:
+        return 'confirmado', 'apagado real verificado por pérdida de ADB'
+    # Se pulsó Power, pero no se pudo confirmar el apagado. Repetir el ciclo
+    # aquí sería peligroso: Power es una tecla de alternancia (toggle). Si
+    # el proyector SÍ se apagó y simplemente no lo detectamos a tiempo,
+    # una segunda pulsación automática lo encendería de nuevo sin que nadie
+    # lo pidiera. Mejor parar y que la persona decida con la pantalla real
+    # delante, en vez de arriesgar un encendido no solicitado.
+    return 'ambiguo', 'Power se envió pero no se pudo confirmar el apagado'
+
+
+def main():
+    lab.preflight()
+    if power() != 'Awake':
+        raise RuntimeError('El proyector no está despierto.')
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        say(f'=== INTENTO {attempt}/{MAX_ATTEMPTS} ===')
+        result, detail = attempt_once()
+        if result == 'confirmado':
+            say('APAGADO_CONFIRMADO_OK')
+            return 0
+        if result == 'ambiguo':
+            say('DETENIDO_SIN_REINTENTAR: ' + detail + ' — Power es un interruptor; '
+                'reintentar a ciegas podría volver a encenderlo. Comprueba el '
+                'proyector a simple vista antes de repetir nada.')
+            return 5
+        if attempt < MAX_ATTEMPTS:
+            say(f'REINTENTANDO ({detail}): no se envió ninguna pulsación, es seguro repetir el ciclo.')
+            time.sleep(3)
+    say('AGOTADOS_LOS_INTENTOS_SIN_LLEGAR_A_ENVIAR_POWER')
+    return 3
 
 
 if __name__ == '__main__':

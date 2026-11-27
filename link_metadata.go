@@ -9,11 +9,18 @@ import (
 
 // The HCI monitor channel also carries authentication packets. Return only
 // metadata for connection and disconnection events associated with this peer.
+//
+// generation increments on every new CONNECTED event for this peer. A
+// subscription (or any other link-scoped fact) captured under one
+// generation must never be trusted after the generation has moved on: that
+// stale-trust bug let a Power press fire into a connection nobody was
+// listening to anymore (reason 0x08 twice during the pre-send wait, then
+// POWER_SIGNAL_EMITTED regardless).
 type linkObserver struct {
 	peer       [6]byte
 	handle     uint16
 	tracked    bool
-	subscribed atomic.Bool
+	generation atomic.Uint64
 }
 
 func (d *linkObserver) accept(b []byte) string {
@@ -25,13 +32,16 @@ func (d *linkObserver) accept(b []byte) string {
 	switch kind {
 	case 4, 5:
 		// Only the first fragment of plain ATT (fixed CID 4) for the tracked link.
-		// Client writes (RX opcode 0x12) are a subscription attempt at the ATT layer.
+		// Client writes (RX opcode 0x12) are logged as a subscription attempt at
+		// the ATT layer, but this raw sniff is NOT a trustworthy subscription
+		// signal on its own (wrong handle validation, survives disconnects) —
+		// the only decision-grade source is BlueZ's own StartNotify/StopNotify
+		// call on the GATT characteristic (see arrowReport in main_pair_power.go).
 		if !d.tracked || len(p) < 9 || int(binary.LittleEndian.Uint16(p[2:4])) != len(p)-4 {
 			return ""
 		}
-		if kind == 5 && p[8] == 0x12 && len(p) >= 17 {
-			d.subscribed.Store(true)
-			return fmt.Sprintf("ATC_SUB_WRITE handle=0x%04x attr=0x%04x", d.handle, binary.LittleEndian.Uint16(p[15:17]))
+		if kind == 5 && p[8] == 0x12 && len(p) >= 11 {
+			return fmt.Sprintf("ATC_SUB_WRITE handle=0x%04x attr=0x%04x", d.handle, binary.LittleEndian.Uint16(p[9:11]))
 		}
 		flags := binary.LittleEndian.Uint16(p[:2])
 		if flags&0x0fff != d.handle || flags&0xc000 != 0 || flags&0x3000 == 0x1000 || binary.LittleEndian.Uint16(p[6:8]) != 4 {
@@ -64,6 +74,7 @@ func (d *linkObserver) accept(b []byte) string {
 			if bytes.Equal(p[8:14], d.peer[:]) {
 				d.handle = handle
 				d.tracked = true
+				d.generation.Add(1)
 				return fmt.Sprintf("CONNECTED handle=0x%04x", handle)
 			}
 			if d.tracked && handle == d.handle {
