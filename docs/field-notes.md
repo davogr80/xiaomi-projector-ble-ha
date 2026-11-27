@@ -69,3 +69,19 @@ El informe experimental de Power usa el teclado HID (`0x66`, pulsación y libera
 En el Mac pasaron las pruebas del gate, los dos informes HID y el parser HCI con tramas sintéticas; se compiló el binario Linux ARM64 y el ejecutable de pruebas Linux, se ejecutó `go vet` para ese destino y se compiló el diálogo Swift. Pasaron la validación Python y `--check-config` en los tres modos. Una prueba de shell con `bluetoothctl` simulado verificó rechazo antes de cambiar el adaptador en el entorno equivocado, salida sin alterar el vínculo en `pair`, y retirada del binario y de `Pairable` tanto tras una ventana normal como tras un fallo simulado.
 
 Los resultados físicos anteriores corresponden a los binarios de laboratorio. La versión unificada del repositorio no se volvió a ejecutar físicamente; no se volvió a emparejar el proyector para este respaldo. No se publican APK, capturas, registros brutos, direcciones locales, claves ni valores de autenticación.
+
+## Ciclo completo cerrado: alta → suscripción → apagado real → encendido → vínculo persistente
+
+Primer ensayo que completó todo el recorrido sin perder el vínculo. Secuencia que funcionó, en un único proceso, sin fases separadas por una desconexión:
+
+1. Se borró solo la entrada obsoleta del Xiaomi **en la Pi** (nunca el mando original) y se abrió `com.xiaomi.mitv.settings.ADD_REMOTE` por ADB.
+2. El agente Go registró HID (`0x1812`) y DIS (`0x180a`) **antes** del anuncio BLE, con el mismo anuncio MGMT de 40 ms verificado en ensayos previos.
+3. El PIN se leyó de la pantalla del proyector (`uiautomator dump`, patrón de 6 dígitos), nunca de un diálogo del Mac ni impreso en ningún log; se pasó al agente por la entrada estándar de SSH.
+4. Android completó el alta, leyó PnP ID (`PNP_READ`) y se suscribió al informe HID (`HOGP_SUBSCRIBED`) **sin que se forzara ninguna desconexión** entre el alta y la suscripción. El tráfico ATT mostró el patrón normal de descubrimiento de servicios (lecturas `0x08`/`0x04` en bucle) antes de suscribirse.
+5. Tras esperar unos segundos a que se estabilizara, la Pi emitió Power (`0x66`, pulsación y liberación). Diez segundos después, el enlace BLE se cerró con `reason=0x08` (supervision timeout) y ADB perdió la conexión de red al proyector en el mismo instante: confirma apagado real, no solo señal BLE.
+6. El script de encendido BLE ya existente reencendió el proyector en segundos.
+7. **Verificación de persistencia:** en los dos lados, el vínculo Pi–Xiaomi siguió `Bonded: yes` tras todo el ciclo, sin ninguna línea `BondStateMachine`/`removeBond` en el log de Android desde el apagado. Es la primera vez que el vínculo sobrevive a un apagado real completo.
+
+**Qué cambió respecto a los ensayos anteriores con pérdida de vínculo:** en los intentos previos, el servicio HID se registraba o bien después de que Android ya hubiera conectado, o bien en una sesión separada de una desconexión forzada para "probar" la suscripción. Eso dejaba una ventana en la que el mando quedaba vinculado pero sin servicio activo, y Android terminaba retirando el vínculo. Registrar el servicio antes del anuncio, en el mismo proceso que el alta, evitó esa ventana.
+
+No se tocaron el mando físico, el enchufe, el apagado por ADB ni ninguna clave de vinculación de otro dispositivo. Pendiente: envolver esto en una acción de Home Assistant que reutilice el vínculo existente sin repetir el alta (el PIN solo debería hacer falta si el vínculo se pierde, algo que ya no se espera en uso normal), y repetir el ciclo unas veces más antes de considerarlo estable para producción.

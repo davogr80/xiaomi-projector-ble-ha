@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 type props map[string]dbus.Variant
@@ -32,13 +33,16 @@ func (v val) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) { return v
 func (v val) StartNotify() *dbus.Error                                { return nil }
 func (v val) StopNotify() *dbus.Error                                 { return nil }
 func main() {
-	mode := flag.String("mode", "pair", "pair, arrow, observe o power-trial")
+	mode := flag.String("mode", "pair", "pair, arrow, observe o pair-power")
 	checkConfig := flag.Bool("check-config", false, "validar parámetros sin tocar BlueZ")
 	checkHost := flag.Bool("check-host", false, "sondear acceso HCI MGMT en el host sin enviar comandos")
 	checkBlueZ := flag.Bool("check-bluez", false, "consultar solo el estado del Xiaomi en BlueZ")
 	flag.Parse()
-	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe" && *mode != "power-trial") {
-		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe o power-trial")
+	// Deja que el adaptador termine transiciones previas (p. ej. parada de
+	// publicidad de un ensayo anterior) antes de tocar el controlador.
+	time.Sleep(2 * time.Second)
+	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe" && *mode != "pair-power") {
+		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe o pair-power")
 		os.Exit(2)
 	}
 	address := os.Getenv("XIAOMI_BLE_PEER")
@@ -85,19 +89,7 @@ func main() {
 		fmt.Printf("BLUEZ_READ_OK Paired=%v Bonded=%v Connected=%v\n", d["Paired"].Value(), d["Bonded"].Value(), d["Connected"].Value())
 		return
 	}
-	if *mode == "power-trial" {
-		all, err := bluezObjects(c)
-		if err != nil {
-			panic(err)
-		}
-		d := all[peer]["org.bluez.Device1"]
-		adapter := all["/org/bluez/hci0"]["org.bluez.Adapter1"]
-		if d["Paired"].Value() != true || d["Bonded"].Value() != true || adapter["Powered"].Value() != true || adapter["Pairable"].Value() != false {
-			fmt.Fprintln(os.Stderr, "POWER_TRIAL_PRECHECK_FAILED")
-			os.Exit(2)
-		}
-	}
-	if *mode == "observe" || *mode == "power-trial" {
+	if *mode == "observe" || *mode == "pair-power" {
 		mac, _ := net.ParseMAC(address)
 		stop, err := observeLink(mac)
 		if err != nil {
@@ -141,7 +133,7 @@ func main() {
 	pnp := dis + "/pnp"
 	add(dis, "org.bluez.GattService1", map[string]interface{}{"UUID": "180a", "Primary": true})
 	add(pnp, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": "2a50", "Service": dis, "Flags": []string{"read"}})
-	if err := c.Export(pnpValue{peer: peer, trace: *mode == "observe"}, pnp, "org.bluez.GattCharacteristic1"); err != nil {
+	if err := c.Export(pnpValue{peer: peer, trace: *mode == "observe" || *mode == "pair-power"}, pnp, "org.bluez.GattCharacteristic1"); err != nil {
 		panic(err)
 	}
 	c.Export(o, root, "org.freedesktop.DBus.ObjectManager")
@@ -150,7 +142,7 @@ func main() {
 		panic(e)
 	}
 	defer b.Call("org.bluez.GattManager1.UnregisterApplication", 0, root)
-	if *mode != "power-trial" {
+	if *mode != "pair-power" {
 		ap := dbus.ObjectPath("/pairing_trial_agent")
 		if e = c.Export(&pairAgent{peer: peer}, ap, "org.bluez.Agent1"); e != nil {
 			panic(e)
@@ -169,22 +161,25 @@ func main() {
 	if *mode == "pair" {
 		duration = 80 * time.Second
 	}
-	if *mode == "power-trial" {
-		duration = 65 * time.Second
+	if *mode == "pair-power" {
+		duration = 150 * time.Second
 	}
-	if e = advertise(duration, func() {
+	runMode := func() {
 		switch *mode {
+		case "pair-power":
+			runPowerProbe(c, ch, peer, report, liveLink, duration, 130*time.Second)
 		case "arrow":
 			runArrowWindow(c, ch, peer, report, duration)
-		case "power-trial":
-			runPowerWindow(c, ch, peer, report, duration)
-		case "observe":
-			fmt.Println("OBSERVE_ONLY_NO_INPUT")
-			time.Sleep(duration)
 		default:
 			time.Sleep(duration)
 		}
-	}); e != nil {
+	}
+	if liveLink != nil && liveLink.tracked && *mode != "pair" && *mode != "pair-power" {
+		fmt.Println("ALREADY_CONNECTED_NO_ADVERTISING")
+		runMode()
+		return
+	}
+	if e = advertise(duration, runMode); e != nil {
 		panic(e)
 	}
 }
@@ -259,12 +254,14 @@ func advertise(duration time.Duration, run func()) error {
 		return e
 	}
 	defer unix.Close(fd)
+	request(fd, 0x003f, []byte{instance}) // retira un anuncio propio sobrante (instancia 1); error si no existe, se ignora
 	f, e := request(fd, 0x003d, nil)
-	if e != nil {
-		return e
-	}
-	if len(f) < 8 || f[7] != 0 {
-		return fmt.Errorf("controller busy")
+	for attempts := 0; e != nil || len(f) < 8 || f[7] != 0; attempts++ {
+		if attempts >= 6 {
+			return fmt.Errorf("controller busy")
+		}
+		time.Sleep(1 * time.Second)
+		f, e = request(fd, 0x003d, nil)
 	}
 	a, _ := hex.DecodeString("02010503ff000006084d4920524303031218040d040500020a00")
 	r, _ := hex.DecodeString("1c09e5b08fe7b1b3e8939de78999e8afade99fb3e981a5e68ea7e599a8")
@@ -487,6 +484,41 @@ func runPowerWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *a
 	fmt.Println("POWER_NOT_SENT_NO_ELIGIBLE_SUBSCRIPTION")
 }
 
+func runPowerProbe(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, obs *linkObserver, duration time.Duration, wait time.Duration) {
+	start := time.Now()
+	deadline := start.Add(wait)
+	subscribed := false
+	for time.Now().Before(deadline) {
+		if r.subscribed.Load() || (obs != nil && obs.subscribed.Load()) {
+			subscribed = true
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if !subscribed {
+		fmt.Println("POWER_PROBE_NO_SUBSCRIPTION")
+		return
+	}
+	if obs == nil || !obs.tracked {
+		fmt.Println("POWER_PROBE_LINK_DOWN")
+		return
+	}
+	fmt.Println("POWER_PROBE_SUBSCRIBED")
+	time.Sleep(5 * time.Second)
+	err := keyboardReport(0x66, func(v []byte) error {
+		return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
+	}, func() { time.Sleep(125 * time.Millisecond) })
+	if err != nil {
+		fmt.Println("POWER_EMIT_ERROR")
+	} else {
+		fmt.Println("POWER_SIGNAL_EMITTED")
+	}
+	if rest := duration - time.Since(start); rest > 0 {
+		time.Sleep(rest)
+	}
+	fmt.Println("POWER_PROBE_DONE")
+}
+
 func runArrowWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, duration time.Duration) {
 	until := time.Now().Add(duration)
 	sent := false
@@ -536,6 +568,30 @@ func (p pnpValue) ReadValue(opts map[string]dbus.Variant) ([]byte, *dbus.Error) 
 	return []byte{2, 0x17, 0x27, 0xb8, 0x32, 0x16, 0x10}, nil
 }
 
+// Linux 6.18 HCIGETCONNLIST, read-only, hci0. No report is printed for other peers.
+func liveLEHandle(peer [6]byte) (uint16, bool, error) {
+	f, e := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 1)
+	if e != nil {
+		return 0, false, e
+	}
+	defer unix.Close(f)
+	data := make([]byte, 4+32*16)
+	le.PutUint16(data[2:4], 32)
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(f), uintptr(0x800448d4), uintptr(unsafe.Pointer(&data[0])))
+	if errno != 0 {
+		return 0, false, errno
+	}
+	for i, n := 0, int(le.Uint16(data[2:4])); i < n && i < 32; i++ {
+		p := data[4+i*16 : 4+(i+1)*16]
+		if p[8] == 0x80 && le.Uint16(p[10:12]) == 1 && string(p[2:8]) == string(peer[:]) {
+			return le.Uint16(p[:2]), true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+var liveLink *linkObserver
+
 func observeLink(mac net.HardwareAddr) (func(), error) {
 	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 1)
 	if err != nil {
@@ -545,9 +601,17 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 		unix.Close(fd)
 		return nil, err
 	}
-	d := linkObserver{}
+	d := &linkObserver{}
+	liveLink = d
 	for i := range d.peer {
 		d.peer[i] = mac[5-i]
+	}
+	if handle, found, err := liveLEHandle(d.peer); err != nil {
+		fmt.Println("HCI_EXISTING_LINK_QUERY_FAILED", err)
+	} else if found {
+		d.handle = handle
+		d.tracked = true
+		fmt.Printf("LINK %d EXISTING_LE handle=0x%04x\n", time.Now().UnixMilli(), handle)
 	}
 	fmt.Println("HCI_MONITOR_READY (sin carga útil)")
 	go func() {
@@ -561,6 +625,9 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 				return
 			}
 			if m := d.accept(b[:n]); m != "" {
+				if strings.Contains(m, "ATT direction=TX") && (strings.HasSuffix(m, "opcode=0x1d") || strings.HasSuffix(m, "opcode=0x1b")) && len(b[:n]) >= 17 {
+					m += fmt.Sprintf(" attr=0x%04x", le.Uint16(b[15:17]))
+				}
 				fmt.Printf("LINK %d %s\n", time.Now().UnixMilli(), m)
 			}
 		}

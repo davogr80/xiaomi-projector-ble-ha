@@ -4,14 +4,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 )
 
 // The HCI monitor channel also carries authentication packets. Return only
 // metadata for connection and disconnection events associated with this peer.
 type linkObserver struct {
-	peer    [6]byte
-	handle  uint16
-	tracked bool
+	peer       [6]byte
+	handle     uint16
+	tracked    bool
+	subscribed atomic.Bool
 }
 
 func (d *linkObserver) accept(b []byte) string {
@@ -23,9 +25,13 @@ func (d *linkObserver) accept(b []byte) string {
 	switch kind {
 	case 4, 5:
 		// Only the first fragment of plain ATT (fixed CID 4) for the tracked link.
-		// Exclude notifications, commands and all payload bytes from output.
+		// Client writes (RX opcode 0x12) are a subscription attempt at the ATT layer.
 		if !d.tracked || len(p) < 9 || int(binary.LittleEndian.Uint16(p[2:4])) != len(p)-4 {
 			return ""
+		}
+		if kind == 5 && p[8] == 0x12 && len(p) >= 17 {
+			d.subscribed.Store(true)
+			return fmt.Sprintf("ATC_SUB_WRITE handle=0x%04x attr=0x%04x", d.handle, binary.LittleEndian.Uint16(p[15:17]))
 		}
 		flags := binary.LittleEndian.Uint16(p[:2])
 		if flags&0x0fff != d.handle || flags&0xc000 != 0 || flags&0x3000 == 0x1000 || binary.LittleEndian.Uint16(p[6:8]) != 4 {

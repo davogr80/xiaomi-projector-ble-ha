@@ -57,3 +57,16 @@ Para verificar el ciclo, observa `KEY_POWER` en Android sin inyectarlo, confirma
 Para ejecutar las pruebas puras en macOS: `go test -v arrow_gate.go arrow_gate_test.go link_metadata.go link_metadata_test.go`. En Linux, `go test -v ./...` incluye asimismo las de validación de configuración y emparejamiento. Las pruebas unitarias no cambian Bluetooth.
 
 No se publican valores de autenticación, claves, vínculos, configuraciones reales, APK, trazas brutas ni lógica de wake. Los modos del repositorio son experimentales; no hay servicio HA de control ni apagado BLE desplegado. Mantén el encendido BLE existente y el apagado ADB como rutas separadas.
+
+## Ciclo completo verificado: alta, suscripción, apagado real y persistencia
+
+Ensayo físico que completó por primera vez todo el ciclo sin desconectar deliberadamente ni perder el vínculo: alta de la Pi como segundo mando → Android se suscribe al informe HID → la Pi envía Power → el proyector se apaga de verdad → se enciende por el script BLE ya existente → **el vínculo Pi–Xiaomi sigue intacto en ambos lados** tras todo eso.
+
+Script de referencia (no publicado con direcciones reales): `xiaomi_pair_power.py` + `xiaomi_att_host_trial.py`, ejecutados desde el Mac contra el host HAOS con las variables `PI_LAN_HOST`, `PI_BLE_ADDR`, `PI_SSH_KEY`, `ANDROID_ADB_TARGET` del `.env.example`. Hallazgos clave:
+
+- **El servicio HID+DIS debe estar registrado en BlueZ *antes* de que Android abra la conexión**, en el mismo proceso que hace el alta. Separar alta y suscripción en dos fases con una desconexión entre medias es lo que producía la pérdida de vínculo observada en los ensayos anteriores.
+- **El PIN se lee de la pantalla del proyector por ADB** (`uiautomator dump`, filtrando el texto de 6 dígitos), no de un diálogo del Mac: el valor vive solo en memoria de Python, nunca se imprime ni se guarda, y no depende de que alguien vea y pulse una ventana del Mac a tiempo.
+- Tras `HOGP_SUBSCRIBED`, conviene esperar unos segundos antes de emitir Power, para dar tiempo a que Android acabe de leer PnP ID y estabilice el canal.
+- La desconexión BLE con `reason=0x08` (supervision timeout) tras emitir Power coincide con el apagado real; verificar siempre con una señal independiente (p. ej. pérdida de ADB/TCP al proyector), nunca solo con `POWER_SIGNAL_EMITTED`.
+
+Detalle completo, con cronología y los ensayos fallidos previos, en la nota de Obsidian del proyecto (fuera de este repo) y en [docs/field-notes.md](docs/field-notes.md).
