@@ -8,167 +8,12 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 	"golang.org/x/sys/unix"
 )
-
-const daemonVersion = "0.1.0-offline"
-
-// daemonOptions are the non-destructive runtime knobs. Nothing here can
-// create, remove or repair a bond.
-type daemonOptions struct {
-	APIAddr    string
-	ExtraGATT  bool
-	LayoutFile string
-}
-
-type daemon struct {
-	c     *dbus.Conn
-	peer  dbus.ObjectPath
-	root  dbus.ObjectPath
-	ch    dbus.ObjectPath
-	nodes []gattNode
-
-	report *arrowReport
-	obs    *linkObserver
-
-	mu   sync.Mutex
-	emit sync.Mutex
-
-	advertising bool
-	gattReady   bool
-	bonded      bool
-	connected   bool
-	blocked     string
-	layoutFP    string
-
-	armed      bool
-	captureGen uint64
-
-	lastKey      string
-	lastKeyAt    time.Time
-	keysAccepted uint64
-	keysRejected uint64
-
-	advMu  sync.Mutex
-	mgmtFD int
-}
-
-func (d *daemon) Status() daemonStatus {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	snap := d.obs.snapshot()
-	st := daemonStatus{
-		Version:           daemonVersion,
-		Bonded:            d.bonded,
-		Connected:         d.connected,
-		Subscribed:        d.report.subscribed.Load() && d.armed && d.captureGen != 0,
-		Advertising:       d.advertising,
-		GATTRegistered:    d.gattReady,
-		Generation:        snap.generation,
-		MonitorOK:         snap.monitorOK,
-		Blocked:           d.blocked,
-		LayoutFingerprint: d.layoutFP,
-		LastKey:           d.lastKey,
-		KeysAccepted:      d.keysAccepted,
-		KeysRejected:      d.keysRejected,
-		PowerAvailable:    false,
-	}
-	if !d.lastKeyAt.IsZero() {
-		st.LastKeyAt = d.lastKeyAt.UTC().Format(time.RFC3339)
-	}
-	return st
-}
-
-func (d *daemon) freshGate() (gateState, error) {
-	bonded, _, peers, err := readPeerFacts(d.c, d.peer)
-	if err != nil {
-		return gateState{}, err
-	}
-	snap := d.obs.snapshot()
-	d.mu.Lock()
-	armed := d.armed
-	capture := d.captureGen
-	d.mu.Unlock()
-	subscribed := d.report.subscribed.Load() && armed
-	return gateState{
-		Bonded:               bonded,
-		Subscribed:           subscribed,
-		SubscribedGeneration: capture,
-		Generation:           snap.generation,
-		Tracked:              snap.tracked,
-		MonitorOK:            snap.monitorOK,
-		PeerPath:             string(d.peer),
-		ConnectedPeers:       peers,
-	}, nil
-}
-
-func (d *daemon) SendKey(name string) (keyResult, *apiError) {
-	spec, ok := lookupKey(name)
-	if !ok {
-		return keyResult{}, &apiError{Status: 400, Code: "unknown_key"}
-	}
-	if !d.emit.TryLock() {
-		return keyResult{}, notReady(blockBusy)
-	}
-	defer d.emit.Unlock()
-
-	g, err := d.freshGate()
-	if err != nil {
-		return keyResult{}, linkChanged(blockBondUnavailable)
-	}
-	reason := gateReason(g)
-	if reason != "" {
-		d.reject()
-		switch reason {
-		case blockBondMissing:
-			return keyResult{}, notReady(reason)
-		case blockNotSubscribed:
-			return keyResult{}, notReady(reason)
-		default:
-			return keyResult{}, linkChanged(reason)
-		}
-	}
-
-	emit := func(v []byte) error {
-		return d.c.Emit(d.ch, "org.freedesktop.DBus.Properties.PropertiesChanged",
-			"org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
-	}
-	press := emit([]byte{0, 0, spec.Usage, 0, 0, 0, 0, 0})
-	time.Sleep(spec.Hold)
-	release := emit(make([]byte, 8))
-	res := keyResult{
-		Key:        spec.Name,
-		Generation: g.Generation,
-		PressOK:    press == nil,
-		ReleaseOK:  release == nil,
-		HoldMS:     spec.Hold.Milliseconds(),
-	}
-	if press != nil {
-		d.reject()
-		return keyResult{}, &apiError{Status: 503, Code: "emit_failed", Reason: "press_report_rejected"}
-	}
-	d.mu.Lock()
-	d.lastKey = spec.Name
-	d.lastKeyAt = time.Now()
-	d.keysAccepted++
-	d.mu.Unlock()
-	if release != nil {
-		// The press may already have reached the host; report it, do not retry.
-		return res, &apiError{Status: 502, Code: "release_failed", Reason: "press_may_have_been_delivered"}
-	}
-	return res, nil
-}
-
-func (d *daemon) reject() {
-	d.mu.Lock()
-	d.keysRejected++
-	d.mu.Unlock()
-}
 
 // runDaemon is the persistent HOGP mode. It never registers a pairing agent,
 // never sets Pairable, never disconnects and never touches bond storage. If the
@@ -207,6 +52,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 		onStart: func() {
 			d.mu.Lock()
 			d.armed = true
+			d.captured = false
 			d.captureGen = 0
 			d.mu.Unlock()
 			fmt.Println("HOGPD_HOGP_SUBSCRIBED")
@@ -214,6 +60,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 		onStop: func() {
 			d.mu.Lock()
 			d.armed = false
+			d.captured = false
 			d.captureGen = 0
 			d.mu.Unlock()
 			fmt.Println("HOGPD_HOGP_UNSUBSCRIBED")
@@ -225,6 +72,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 		os.Exit(4)
 	}
 	d.report.sender = dbus.Sender(bluez)
+	d.bluezOwner = bluez
 
 	if err := d.registerGATT(); err != nil {
 		fmt.Fprintln(os.Stderr, "HOGPD_GATT_REGISTER_FAILED:", err)
@@ -252,6 +100,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 
 	d.refresh()
 	go d.monitor()
+	go d.advertisingLoop()
 
 	<-ctx.Done()
 	fmt.Println("HOGPD_STOPPING")
@@ -263,30 +112,15 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 	// No Device1.Disconnect: leaving is not a reason to tear down the link.
 }
 
-func bluezNameOwner(c *dbus.Conn) (string, error) {
-	var owner string
-	err := c.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, "org.bluez").Store(&owner)
-	return owner, err
-}
-
-// readPeerFacts reads BlueZ once. It never writes and never removes anything.
-func readPeerFacts(c *dbus.Conn, peer dbus.ObjectPath) (bonded, connected bool, peers []string, err error) {
-	all, err := bluezObjects(c)
-	if err != nil {
-		return false, false, nil, err
+// advertisingLoop applies wantAdvertising once a second. It is independent of
+// the state tick so a dead HCI monitor still causes the instance to be removed
+// instead of remaining advertised as if the daemon were operational.
+func (d *daemon) advertisingLoop() {
+	tick := time.NewTicker(1 * time.Second)
+	defer tick.Stop()
+	for range tick.C {
+		d.setAdvertising(d.wantAdvertising())
 	}
-	d := all[peer]["org.bluez.Device1"]
-	if d == nil {
-		return false, false, nil, nil
-	}
-	bonded = d["Bonded"].Value() == true
-	connected = d["Connected"].Value() == true
-	for path, ifaces := range all {
-		if ifaces["org.bluez.Device1"]["Connected"].Value() == true {
-			peers = append(peers, string(path))
-		}
-	}
-	return bonded, connected, peers, nil
 }
 
 func (d *daemon) registerGATT() error {

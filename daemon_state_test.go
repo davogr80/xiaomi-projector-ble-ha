@@ -8,6 +8,7 @@ func readyGate() gateState {
 	return gateState{
 		Bonded:               true,
 		Subscribed:           true,
+		Captured:             true,
 		SubscribedGeneration: 7,
 		Generation:           7,
 		Tracked:              true,
@@ -56,30 +57,43 @@ func TestGateFailsClosed(t *testing.T) {
 
 func TestAdvanceCaptureRequiresFreshSubscription(t *testing.T) {
 	// StartNotify before the HCI observer sees the link: wait.
-	if armed, cap, stale := advanceCapture(true, true, false, 4, 0); !armed || cap != 0 || stale {
-		t.Fatalf("sin enlace: armed=%v cap=%d stale=%v", armed, cap, stale)
+	if armed, captured, cap, stale := advanceCapture(true, true, false, false, 4, 0); !armed || captured || cap != 0 || stale {
+		t.Fatalf("sin enlace: armed=%v captured=%v cap=%d stale=%v", armed, captured, cap, stale)
 	}
 	// Link seen: capture its generation.
-	armed, cap, stale := advanceCapture(true, true, true, 4, 0)
-	if !armed || cap != 4 || stale {
-		t.Fatalf("captura: armed=%v cap=%d stale=%v", armed, cap, stale)
+	armed, captured, cap, stale := advanceCapture(true, true, true, false, 4, 0)
+	if !armed || !captured || cap != 4 || stale {
+		t.Fatalf("captura: armed=%v captured=%v cap=%d stale=%v", armed, captured, cap, stale)
 	}
 	// Same generation: stable.
-	if _, c, _ := advanceCapture(true, true, true, 4, 4); c != 4 {
+	if _, _, c, _ := advanceCapture(true, true, true, true, 4, 4); c != 4 {
 		t.Fatalf("cap=%d", c)
 	}
 	// Reconnect (generation changed): drop trust and demand StartNotify again.
-	armed, cap, stale = advanceCapture(true, true, true, 5, 4)
-	if armed || cap != 0 || !stale {
-		t.Fatalf("reconexión: armed=%v cap=%d stale=%v", armed, cap, stale)
+	armed, captured, cap, stale = advanceCapture(true, true, true, true, 5, 4)
+	if armed || captured || cap != 0 || !stale {
+		t.Fatalf("reconexión: armed=%v captured=%v cap=%d stale=%v", armed, captured, cap, stale)
 	}
 	// Still subscribed but not re-armed: must not recapture on its own.
-	if armed, cap, _ := advanceCapture(true, false, true, 5, 0); armed || cap != 0 {
-		t.Fatalf("rearmado espontáneo: armed=%v cap=%d", armed, cap)
+	if armed, captured, _, _ := advanceCapture(true, false, true, false, 5, 0); armed || captured {
+		t.Fatalf("rearmado espontáneo: armed=%v captured=%v", armed, captured)
 	}
 	// StopNotify clears everything.
-	if armed, cap, _ := advanceCapture(false, true, true, 5, 5); armed || cap != 0 {
-		t.Fatalf("stop: armed=%v cap=%d", armed, cap)
+	if armed, captured, cap, _ := advanceCapture(false, true, true, true, 5, 5); armed || captured || cap != 0 {
+		t.Fatalf("stop: armed=%v captured=%v cap=%d", armed, captured, cap)
+	}
+}
+
+func TestAdvanceCaptureAcceptsGenerationZero(t *testing.T) {
+	// A link that existed before the daemon started has generation 0 and will
+	// not emit a new CONNECTED event. Its subscription must still be trusted.
+	armed, captured, cap, stale := advanceCapture(true, true, true, false, 0, 0)
+	if !armed || !captured || cap != 0 || stale {
+		t.Fatalf("gen 0: armed=%v captured=%v cap=%d stale=%v", armed, captured, cap, stale)
+	}
+	if r := gateReason(gateState{Bonded: true, Subscribed: true, Captured: true, SubscribedGeneration: 0,
+		Generation: 0, Tracked: true, MonitorOK: true, PeerPath: testPeer, ConnectedPeers: []string{testPeer}}); r != "" {
+		t.Fatalf("gate gen 0=%q", r)
 	}
 }
 

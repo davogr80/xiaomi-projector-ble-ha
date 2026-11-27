@@ -60,6 +60,17 @@ arranque
   `StartNotify` de BlueZ, monitor HCI vivo, un único dispositivo conectado y
   la misma generación de enlace. Un cambio de generación invalida la
   suscripción hasta un nuevo `StartNotify`.
+- La generación 0 es válida cuando el enlace ya existía al arrancar (no habrá
+  un evento `CONNECTED` nuevo). Por eso la suscripción se marca con un flag
+  `captured` independiente del número, y el arranque siembra la generación del
+  enlace preexistente en 1; nunca se usa 0 como centinela.
+- Salud del ciclo: si el monitor HCI muere, se retira el anuncio y todo queda
+  bloqueado (`monitor_down`); no se finge un reanuncio operativo. Si cambia el
+  owner D-Bus de `org.bluez` (reinicio de `bluetoothd`), el `sender` de
+  `StartNotify` y el registro GATT de la fase anterior dejan de ser válidos:
+  el daemon marca `bluez_restarted`, retira el anuncio y rechaza teclas. **No
+  hay recuperación automática en esta fase**: hay que reiniciar el daemon, y
+  eso queda fuera del primer ensayo físico (ver §7).
 
 ## 4. API local
 
@@ -159,9 +170,17 @@ Datos a comparar **sin modificar nada**:
 | Servicio GAP `0x2A01` | lectura GATT desde un cliente de prueba | ídem |
 
 No se debe fijar `0x03C1` (teclado) ni `0x0180` (mando genérico) por
-imitación: primero se mide el valor del mando original. Cambiar la apariencia
-requiere `Set Appearance` por MGMT o un AD nuevo, y es una prueba aparte con
-rollback; no forma parte de este entregable.
+imitación: primero se mide el valor del mando original. En BlueZ 5.86 el
+`0x2A01` del GAP se sirve desde `btd_adapter_get_class`
+(`gap_appearance_read_cb`, `src/gatt-database.c`), es decir, desde la clase del
+adaptador y no desde nuestro árbol GATT. El comando MGMT «Set Appearance»
+aparece en `doc/mgmt-protocol.rst`, pero no se localizó su manejador en esta
+versión descargada; no se propone usarlo ni se afirma que esté disponible.
+Cambiar apariencia o clase sería una prueba aparte con rollback y medida previa
+del mando original; no forma parte de este entregable. La relación entre el
+icono ausente y el fallo de reconexión sigue **sin demostrar**: puede ser solo
+clasificación de UI o puede señalar un perfil incompleto, pero ninguna de las
+dos cosas se deduce de los datos actuales.
 
 ## 7. Despliegue mínimo reversible (fase posterior, no ejecutado)
 
@@ -187,6 +206,14 @@ Criterio de NO-GO: bucle `reason=0x13`, pérdida del vínculo en Android, o
 `/state` sin `subscribed` tras la ventana acordada. En ese caso se para el
 daemon y se vuelve al rollback; no se repite el alta automáticamente.
 
+**Fuera del primer ensayo:** si `bluetoothd` se reinicia durante la prueba, el
+daemon detecta el cambio de owner, retira el anuncio y queda bloqueado
+(`bluez_restarted`). No se re-registra el GATT ni se renueva el `sender`; la
+recuperación es reiniciar el proceso y repetir la comprobación de `/state`.
+Tampoco se recupera automáticamente una muerte del monitor HCI
+(`monitor_down`). Ambas cosas se documentan como límite conocido, no como
+funcionalidad de esta fase.
+
 ## 8. Integración HA: fase separada
 
 No está lista ni demostrada. La API escucha en loopback **del host**; el
@@ -207,9 +234,13 @@ El encendido BLE existente y el apagado por ADB se mantienen intactos.
 Ejecutada en macOS (portable) y compilación cruzada Linux/ARM64; sin hardware,
 sin ADB, sin SSH, sin pairing:
 
-- `go test -race` de la suite nueva: ver salida en la nota del proyecto.
+- `go test -race` de la suite nueva: 29 tests, PASS, incluidos `refresh` real
+  con D-Bus inyectado (sin panic de doble unlock), enlace preexistente con
+  generación 0, reinicio de BlueZ y monitor HCI muerto.
 - `GOOS=linux GOARCH=arm64 go vet ./...`: limpio.
-- `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build`: OK; binario ELF64 aarch64.
+- `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false`:
+  OK; binario ELF64 aarch64, SHA-256
+  `c9868cb26dd37afb4d1e4d24d9b704f15cc6fea03482948f5ef1bac0366dab4c`.
 - `go test -c` cruzado: binario de tests ARM64 generado.
 - Suite Go existente (`arrow_gate`, `link_metadata`) y 19 tests Python: OK.
 - `gofmt` limpio y `git diff --check` sin errores.

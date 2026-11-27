@@ -1,0 +1,203 @@
+package main
+
+import (
+	"sync"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+const daemonVersion = "0.1.0-offline"
+
+// daemonOptions are the non-destructive runtime knobs. Nothing here can
+// create, remove or repair a bond.
+type daemonOptions struct {
+	APIAddr    string
+	ExtraGATT  bool
+	LayoutFile string
+}
+
+type daemon struct {
+	c     *dbus.Conn
+	peer  dbus.ObjectPath
+	root  dbus.ObjectPath
+	ch    dbus.ObjectPath
+	nodes []gattNode
+
+	report *arrowReport
+	obs    *linkObserver
+
+	mu     sync.Mutex
+	sendMu sync.Mutex
+
+	advertising bool
+	bluezStale  bool
+	bluezOwner  string
+	gattReady   bool
+	bonded      bool
+	connected   bool
+	blocked     string
+	layoutFP    string
+
+	armed      bool
+	captured   bool
+	captureGen uint64
+
+	lastKey      string
+	lastKeyAt    time.Time
+	keysAccepted uint64
+	keysRejected uint64
+
+	advMu  sync.Mutex
+	mgmtFD int
+
+	// Injection points for offline tests. Nil means the real BlueZ/HCI/API
+	// implementation. They never widen what the daemon is allowed to do.
+	facts      func() (bonded, connected bool, peers []string, err error)
+	emitReport func([]byte) error
+	advWant    func(bool)
+	owner      func() (string, error)
+}
+
+// peerFacts reads the peer view from BlueZ, or from the injected source in
+// tests. It is read-only either way.
+func (d *daemon) peerFacts() (bonded, connected bool, peers []string, err error) {
+	if d.facts != nil {
+		return d.facts()
+	}
+	return readPeerFacts(d.c, d.peer)
+}
+
+func (d *daemon) Status() daemonStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	snap := d.obs.snapshot()
+	st := daemonStatus{
+		Version:           daemonVersion,
+		Bonded:            d.bonded,
+		Connected:         d.connected,
+		Subscribed:        d.report.subscribed.Load() && d.armed && d.captured,
+		Advertising:       d.advertising,
+		GATTRegistered:    d.gattReady,
+		Generation:        snap.generation,
+		MonitorOK:         snap.monitorOK,
+		Blocked:           d.blocked,
+		LayoutFingerprint: d.layoutFP,
+		LastKey:           d.lastKey,
+		KeysAccepted:      d.keysAccepted,
+		KeysRejected:      d.keysRejected,
+		PowerAvailable:    false,
+	}
+	if !d.lastKeyAt.IsZero() {
+		st.LastKeyAt = d.lastKeyAt.UTC().Format(time.RFC3339)
+	}
+	return st
+}
+
+func (d *daemon) freshGate() (gateState, error) {
+	bonded, _, peers, err := d.peerFacts()
+	if err != nil {
+		return gateState{}, err
+	}
+	snap := d.obs.snapshot()
+	d.mu.Lock()
+	armed := d.armed
+	captured := d.captured
+	capture := d.captureGen
+	d.mu.Unlock()
+	subscribed := d.report.subscribed.Load() && armed
+	return gateState{
+		Bonded:               bonded,
+		Subscribed:           subscribed,
+		Captured:             captured,
+		SubscribedGeneration: capture,
+		Generation:           snap.generation,
+		Tracked:              snap.tracked,
+		MonitorOK:            snap.monitorOK,
+		PeerPath:             string(d.peer),
+		ConnectedPeers:       peers,
+	}, nil
+}
+
+func (d *daemon) SendKey(name string) (keyResult, *apiError) {
+	spec, ok := lookupKey(name)
+	if !ok {
+		return keyResult{}, &apiError{Status: 400, Code: "unknown_key"}
+	}
+	if !d.sendMu.TryLock() {
+		return keyResult{}, notReady(blockBusy)
+	}
+	defer d.sendMu.Unlock()
+
+	d.mu.Lock()
+	stale := d.bluezStale
+	d.mu.Unlock()
+	if stale {
+		return keyResult{}, linkChanged(blockBlueZRestart)
+	}
+
+	g, err := d.freshGate()
+	if err != nil {
+		return keyResult{}, linkChanged(blockBondUnavailable)
+	}
+	reason := gateReason(g)
+	if reason != "" {
+		d.reject()
+		switch reason {
+		case blockBondMissing:
+			return keyResult{}, notReady(reason)
+		case blockNotSubscribed:
+			return keyResult{}, notReady(reason)
+		default:
+			return keyResult{}, linkChanged(reason)
+		}
+	}
+
+	emit := func(v []byte) error {
+		if d.emitReport != nil {
+			return d.emitReport(v)
+		}
+		return d.c.Emit(d.ch, "org.freedesktop.DBus.Properties.PropertiesChanged",
+			"org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
+	}
+	press := emit([]byte{0, 0, spec.Usage, 0, 0, 0, 0, 0})
+	time.Sleep(spec.Hold)
+	release := emit(make([]byte, 8))
+	res := keyResult{
+		Key:        spec.Name,
+		Generation: g.Generation,
+		PressOK:    press == nil,
+		ReleaseOK:  release == nil,
+		HoldMS:     spec.Hold.Milliseconds(),
+	}
+	if press != nil {
+		d.reject()
+		return keyResult{}, &apiError{Status: 503, Code: "emit_failed", Reason: "press_report_rejected"}
+	}
+	d.mu.Lock()
+	d.lastKey = spec.Name
+	d.lastKeyAt = time.Now()
+	d.keysAccepted++
+	d.mu.Unlock()
+	if release != nil {
+		// The press may already have reached the host; report it, do not retry.
+		return res, &apiError{Status: 502, Code: "release_failed", Reason: "press_may_have_been_delivered"}
+	}
+	return res, nil
+}
+
+func (d *daemon) reject() {
+	d.mu.Lock()
+	d.keysRejected++
+	d.mu.Unlock()
+}
+
+// currentOwner returns the D-Bus owner of org.bluez, or the injected value in
+// tests. A restart of bluetoothd invalidates the pairing sender and every GATT
+// registration made through the old process.
+func (d *daemon) currentOwner() (string, error) {
+	if d.owner != nil {
+		return d.owner()
+	}
+	return bluezNameOwner(d.c)
+}

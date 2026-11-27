@@ -259,3 +259,69 @@ Los permisos/root en HAOS y la persistencia de systemd siguen sin verificar.
 ha demostrado reconexión sin PIN, suscripción tras reconexión ni que el icono
 sea solo UI. El primer hito físico sigue siendo una flecha con el vínculo
 existente; el plan reversible está en `docs/daemon.md` §7.
+
+
+### Followup revisión independiente — B1/B2 y ciclo (mismo día, offline)
+
+Revisión del commit `9e9506b` marcó NO-GO antes de hardware. Reproducido en rojo
+y corregido en la misma rama:
+
+**B1 — doble unlock en `refresh` (fatal).** `daemon_monitor.go` tomaba
+`d.mu.Lock()` con `defer d.mu.Unlock()` y además hacía `Unlock()` explícito.
+El test `TestRefreshDoesNotDoubleUnlock`, con D-Bus inyectado (sin hardware),
+falló primero con:
+
+```
+fatal error: sync: unlock of unlocked mutex
+... (*daemon).refresh ... daemon_monitor.go:58
+```
+
+Corregido: un solo `Unlock()` explícito, sin `defer`. El mismo test pasa y
+ejercita el `refresh` real (hechos inyectados, observer y report reales).
+
+**B2 — enlace preexistente con generación 0.** `observeLink` marcaba
+`tracked=true` sin evento `CONNECTED`; `advanceCapture` usaba `capture==0` como
+centinela, así que la suscripción nunca se consideraba capturada y `refresh`
+dejaba `blocked=not_subscribed` (y `SendKey` quedaba inconsistente). Rojo:
+
+```
+HOGPD_BLOCKED reason=not_subscribed
+--- FAIL: TestPreexistingLinkGenerationZero
+    enlace preexistente bloqueado: "not_subscribed"
+```
+
+Corregido: flag `captured` separado del número de generación (0 es válido para
+un enlace ya existente), `gateReason` exige `Captured`, y `observeLink` siembra
+la generación del enlace preexistente en 1. Regresión: `refresh` real +
+`SendKey` con emisión inyectada, sin D-Bus ni radio.
+
+**Ciclo de vida.** Añadido sin ampliar el alcance funcional:
+
+- Cambio de owner D-Bus de `org.bluez` (reinicio de `bluetoothd`): `refresh`
+  compara el owner capturado al arrancar; si cambia o falla la lectura, marca
+  `bluez_restarted`, bloquea teclas y retira el anuncio. No se re-registra GATT
+  ni se renueva el `sender`: **sin recuperación automática**; hay que reiniciar
+  el daemon. Documentado como fuera del primer ensayo.
+- Monitor HCI muerto: se limpia la captura, `blocked=monitor_down` y
+  `wantAdvertising()` devuelve false; el supervisor retira la instancia. No se
+  finge un reanuncio operativo. Tampoco hay recuperación automática.
+
+**GAP.** Corregido el texto: en BlueZ 5.86 `0x2A01` se sirve desde
+`btd_adapter_get_class` (`gap_appearance_read_cb`); el comando MGMT Set
+Appearance figura en la documentación pero no se localizó manejador en esta
+versión. No se propone cambiar apariencia/clase y sigue sin demostrarse que el
+icono ausente sea solo UI o que afecte a la reconexión.
+
+**Verificación final:**
+
+- Suite portable nueva con `-race`: 29 tests, PASS. Incluye `refresh` real con
+  doble-unlock, generación 0, cambio de owner, error de owner y monitor caído.
+- `go test -race` de `arrow_gate`/`link_metadata`: `ok`.
+- `GOOS=linux GOARCH=arm64 go vet ./...`: limpio.
+- Build ARM64: `-trimpath -buildvcs=false`, 10 999 021 bytes, SHA-256
+  `c9868cb26dd37afb4d1e4d24d9b704f15cc6fea03482948f5ef1bac0366dab4c`.
+- 19 tests Python: OK. `gofmt`/`git diff --check`: limpios.
+
+**Límites**: sigue sin haber hardware, pairing, anuncio real ni despliegue. El
+rollback `pre-fix-20261127-f5f571f` y la rama `fix/p0-robustez` no se tocan. No
+se despliega hasta la revisión del padre.

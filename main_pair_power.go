@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"flag"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -422,48 +420,6 @@ func parsePasskey(s string) (uint64, error) {
 	return 0, fmt.Errorf("entrada inválida")
 }
 
-type arrowReport struct {
-	sender     dbus.Sender
-	subscribed atomic.Bool
-	// onStart/onStop are optional hooks for the persistent daemon. They let it
-	// stamp the link generation at the moment BlueZ accepts the subscription.
-	onStart func()
-	onStop  func()
-}
-
-func (*arrowReport) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) {
-	return make([]byte, 8), nil
-}
-func (r *arrowReport) StartNotify(sender dbus.Sender) *dbus.Error {
-	if sender != r.sender {
-		return dbus.NewError("org.bluez.Error.NotAuthorized", nil)
-	}
-	r.subscribed.Store(true)
-	if r.onStart != nil {
-		r.onStart()
-	}
-	fmt.Println("HOGP_SUBSCRIBED")
-	return nil
-}
-func (r *arrowReport) StopNotify(sender dbus.Sender) *dbus.Error {
-	if sender != r.sender {
-		return dbus.NewError("org.bluez.Error.NotAuthorized", nil)
-	}
-	r.subscribed.Store(false)
-	if r.onStop != nil {
-		r.onStop()
-	}
-	return nil
-}
-func bluezObjects(c *dbus.Conn) (map[dbus.ObjectPath]map[string]map[string]dbus.Variant, error) {
-	// godbus decodes a{oa{sa{sv}}} as this exact map, not the named map used to export GATT.
-	var all map[dbus.ObjectPath]map[string]map[string]dbus.Variant
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	err := c.Object("org.bluez", "/").CallWithContext(ctx, "org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).Store(&all)
-	return all, err
-}
-
 func runPowerWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, duration time.Duration) {
 	eligible := func() bool {
 		if !r.subscribed.Load() {
@@ -653,6 +609,11 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 	} else if found {
 		d.handle = handle
 		d.tracked = true
+		// A link that already existed will not emit a new CONNECTED event for
+		// this process. Start its epoch at 1 so generation 0 stays reserved for
+		// "no event seen yet"; subscriptions captured here are still trusted
+		// through the explicit captured flag.
+		d.generation.Store(1)
 		fmt.Printf("LINK %d EXISTING_LE handle=0x%04x\n", time.Now().UnixMilli(), handle)
 	}
 	fmt.Println("HCI_MONITOR_READY (sin carga útil)")

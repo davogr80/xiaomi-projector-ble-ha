@@ -12,6 +12,7 @@ const (
 	blockSecondaryLink    = "secondary_connection"
 	blockNotConnected     = "peer_not_connected"
 	blockBusy             = "busy"
+	blockBlueZRestart     = "bluez_restarted"
 )
 
 // gateState is the coherent set of facts needed to decide whether a report may
@@ -21,8 +22,10 @@ type gateState struct {
 	// Subscribed is BlueZ's StartNotify/StopNotify state (not raw ATT).
 	Subscribed bool
 	// SubscribedGeneration is the link generation captured when the
-	// subscription was observed.
+	// subscription was observed. Generation 0 is valid for a pre-existing
+	// link, so Captured is the sentinel, never the numeric value.
 	SubscribedGeneration uint64
+	Captured             bool
 	// Generation and Tracked come from the HCI observer snapshot.
 	Generation uint64
 	Tracked    bool
@@ -39,7 +42,7 @@ func gateReason(g gateState) string {
 	if !g.Bonded {
 		return blockBondMissing
 	}
-	if !g.Subscribed {
+	if !g.Subscribed || !g.Captured {
 		return blockNotSubscribed
 	}
 	if !g.MonitorOK {
@@ -67,20 +70,22 @@ func gateReason(g gateState) string {
 // A subscription is trusted only after (a) BlueZ called StartNotify, (b) the
 // HCI observer has a link, and (c) the link generation captured at that moment
 // has not moved. A generation change drops the trust until a new StartNotify.
-func advanceCapture(subscribed, armed, tracked bool, gen, capture uint64) (newArmed bool, newCapture uint64, stale bool) {
+func advanceCapture(subscribed, armed, tracked, captured bool, gen, capture uint64) (newArmed, newCaptured bool, newCapture uint64, stale bool) {
 	if !subscribed {
-		return false, 0, false
+		return false, false, 0, false
 	}
 	if !armed || !tracked {
-		return armed, capture, false
+		return armed, captured, capture, false
 	}
-	if capture == 0 {
-		return true, gen, false
+	if !captured {
+		// Generation 0 is legitimate on a link that existed before the daemon
+		// started, so "captured" is a separate flag rather than capture==0.
+		return true, true, gen, false
 	}
 	if gen != capture {
-		return false, 0, true
+		return false, false, 0, true
 	}
-	return true, capture, false
+	return true, true, capture, false
 }
 
 // daemonStatus is the JSON contract of GET /state. It intentionally omits the

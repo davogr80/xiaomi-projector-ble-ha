@@ -8,13 +8,16 @@ import (
 // refresh reads BlueZ once, updates the cached view and the informational
 // block reason. It never writes to BlueZ.
 func (d *daemon) refresh() {
-	bonded, connected, peers, err := readPeerFacts(d.c, d.peer)
+	bonded, connected, peers, err := d.peerFacts()
+	ownerStale := d.bluezOwnerChanged()
 	snap := d.obs.snapshot()
 	subscribed := d.report.subscribed.Load()
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	prevBlocked, prevBonded := d.blocked, d.bonded
+	prevBlocked, prevBonded, prevStale := d.blocked, d.bonded, d.bluezStale
+	if ownerStale {
+		d.bluezStale = true
+	}
 	if err != nil {
 		d.blocked = blockBondUnavailable
 		d.bonded = false
@@ -22,18 +25,21 @@ func (d *daemon) refresh() {
 	} else {
 		d.bonded, d.connected = bonded, connected
 		switch {
+		case d.bluezStale:
+			d.blocked = blockBlueZRestart
 		case !bonded:
 			d.blocked = blockBondMissing
 		case !snap.monitorOK:
 			d.blocked = blockMonitorDown
 		case !snap.tracked:
 			d.blocked = blockLinkNotTracked
-		case !subscribed || !d.armed || d.captureGen == 0:
+		case !subscribed || !d.armed || !d.captured:
 			d.blocked = blockNotSubscribed
 		default:
 			d.blocked = gateReason(gateState{
 				Bonded:               bonded,
 				Subscribed:           subscribed && d.armed,
+				Captured:             d.captured,
 				SubscribedGeneration: d.captureGen,
 				Generation:           snap.generation,
 				Tracked:              snap.tracked,
@@ -43,8 +49,11 @@ func (d *daemon) refresh() {
 			})
 		}
 	}
-	blocked, nowBonded := d.blocked, d.bonded
+	blocked, nowBonded, nowStale := d.blocked, d.bonded, d.bluezStale
 	d.mu.Unlock()
+	if !prevStale && nowStale {
+		fmt.Println("HOGPD_BLUEZ_RESTARTED (sin recuperación automática; reiniciar el daemon)")
+	}
 	if err != nil {
 		return
 	}
@@ -55,7 +64,30 @@ func (d *daemon) refresh() {
 	} else if prevBlocked != "" && blocked == "" {
 		fmt.Println("HOGPD_READY_FOR_KEYS")
 	}
-	d.setAdvertising(bonded && !snap.tracked)
+}
+
+// bluezOwnerChanged compares the current org.bluez owner with the one captured
+// at startup. Any change or read error is treated as a restart: fail closed.
+func (d *daemon) bluezOwnerChanged() bool {
+	d.mu.Lock()
+	known := d.bluezOwner
+	d.mu.Unlock()
+	if known == "" {
+		return false
+	}
+	cur, err := d.currentOwner()
+	return err != nil || cur != known
+}
+
+// wantAdvertising is the single advertising policy: only when a bond exists,
+// no link is tracked, the HCI monitor is healthy and BlueZ has not restarted.
+// With a dead monitor the daemon must stop advertising instead of pretending
+// to be operational.
+func (d *daemon) wantAdvertising() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	snap := d.obs.snapshot()
+	return d.bonded && !d.bluezStale && snap.monitorOK && !snap.tracked
 }
 
 // monitor runs the 1 s supervisor: refresh state, keep advertising alive,
@@ -69,8 +101,13 @@ func (d *daemon) monitor() {
 
 		snap := d.obs.snapshot()
 		d.mu.Lock()
-		armed, capture, stale := advanceCapture(d.report.subscribed.Load(), d.armed, snap.tracked, snap.generation, d.captureGen)
-		d.armed, d.captureGen = armed, capture
+		if !snap.monitorOK {
+			d.armed, d.captured, d.captureGen = false, false, 0
+			d.mu.Unlock()
+			continue
+		}
+		armed, captured, capture, stale := advanceCapture(d.report.subscribed.Load(), d.armed, snap.tracked, d.captured, snap.generation, d.captureGen)
+		d.armed, d.captured, d.captureGen = armed, captured, capture
 		d.mu.Unlock()
 		if stale {
 			fmt.Println("HOGPD_SUBSCRIPTION_STALE")
