@@ -82,3 +82,5 @@ Repitiendo el mismo patrón de alta (`xiaomi_pair_keys.py`, modo `pair-keys`) y 
 **Menú confirmado:** capturando el mando original con `getevent` se vio que envía `KEY_COMPOSE`, que corresponde a HID `0x65` ("Keyboard Application"), no `0x76`. Con ese código, el menú se abrió en el proyector real. Flechas, Aceptar, Volumen +/−, Power y Menú verificados con el mismo canal único.
 
 **Reconexión sin PIN:** cerrada sin éxito tras extender la espera a 160 s; el resultado fue peor que antes (Android ni completa el descubrimiento de servicios). Recomendación: repetir el ciclo completo de alta cada vez (automático, ~15-25 s, sin intervención humana) para una futura acción de HA. Detalle en [docs/field-notes.md](docs/field-notes.md).
+
+**Hipótesis de la caché descartada:** repitiendo la prueba con un vínculo recién creado en ambos lados (sin residuo posible de los experimentos de Home), el resultado fue idéntico. El problema es estructural, no un residuo: Android solo acepta la conexión HID de este periférico cuando «Añadir mando» está abierto dirigiendo el proceso. Detalle en [docs/field-notes.md](docs/field-notes.md).
