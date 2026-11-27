@@ -32,3 +32,36 @@ func TestLinkMetadata(t *testing.T) {
 		t.Fatalf("ACL must not be logged: %q", msg)
 	}
 }
+
+func TestDiagnosticMetadata(t *testing.T) {
+	peer := [6]byte{6, 5, 4, 3, 2, 1}
+	d := linkObserver{peer: peer, handle: 0x40, tracked: true}
+	mk := func(kind byte, data ...byte) []byte {
+		return append([]byte{kind, 0, 0, 0, byte(len(data)), 0}, data...)
+	}
+	att := mk(4, 0x40, 0x20, 7, 0, 3, 0, 4, 0, 0x0a, 0x13, 0)
+	if got := d.accept(att); got != "ATT direction=TX handle=0x0040 opcode=0x0a" {
+		t.Fatalf("ATT metadata absent or excess: %q", got)
+	}
+	ind := mk(5, 0x40, 0x20, 9, 0, 5, 0, 4, 0, 0x1d, 0x13, 0, 0xde, 0xad)
+	if got := d.accept(ind); got != "ATT direction=RX handle=0x0040 opcode=0x1d" || strings.Contains(got, "dead") {
+		t.Fatalf("ATT metadata absent or contains payload: %q", got)
+	}
+	for name, frame := range map[string][]byte{
+		"unknown handle": mk(4, 0x41, 0x20, 7, 0, 3, 0, 4, 0, 0x0a, 0x13, 0),
+		"SMP":            mk(5, 0x40, 0x20, 7, 0, 3, 0, 6, 0, 0x0a, 0x13, 0),
+		"continuation":   mk(5, 0x40, 0x10, 7, 0, 3, 0, 4, 0, 0x0a, 0x13, 0),
+		"notification":   mk(5, 0x40, 0x20, 7, 0, 3, 0, 4, 0, 0x1b, 0x13, 0),
+		"invalid length": mk(5, 0x40, 0x30, 5, 0, 8, 0, 4, 0, 0x0b),
+	} {
+		if got := d.accept(frame); got != "" {
+			t.Errorf("%s was not filtered: %q", name, got)
+		}
+	}
+	if got := d.accept(mk(16, 0x23, 0, 0, 0, 0x14, 0, 6, 5, 4, 3, 2, 1, 1)); got != "MGMT_DISCONNECT cookie=0x00000023" {
+		t.Fatalf("MGMT request not identified: %q", got)
+	}
+	if got := d.accept(mk(16, 0x23, 0, 0, 0, 0x14, 0, 7, 5, 4, 3, 2, 1, 1)); got != "" {
+		t.Fatalf("non-peer MGMT reported: %q", got)
+	}
+}

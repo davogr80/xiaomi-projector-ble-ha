@@ -32,13 +32,13 @@ func (v val) ReadValue(map[string]dbus.Variant) ([]byte, *dbus.Error) { return v
 func (v val) StartNotify() *dbus.Error                                { return nil }
 func (v val) StopNotify() *dbus.Error                                 { return nil }
 func main() {
-	mode := flag.String("mode", "pair", "pair, arrow u observe")
+	mode := flag.String("mode", "pair", "pair, arrow, observe o power-trial")
 	checkConfig := flag.Bool("check-config", false, "validar parámetros sin tocar BlueZ")
 	checkHost := flag.Bool("check-host", false, "sondear acceso HCI MGMT en el host sin enviar comandos")
 	checkBlueZ := flag.Bool("check-bluez", false, "consultar solo el estado del Xiaomi en BlueZ")
 	flag.Parse()
-	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe") {
-		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow u observe")
+	if flag.NArg() != 0 || (*mode != "pair" && *mode != "arrow" && *mode != "observe" && *mode != "power-trial") {
+		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe o power-trial")
 		os.Exit(2)
 	}
 	address := os.Getenv("XIAOMI_BLE_PEER")
@@ -85,7 +85,19 @@ func main() {
 		fmt.Printf("BLUEZ_READ_OK Paired=%v Bonded=%v Connected=%v\n", d["Paired"].Value(), d["Bonded"].Value(), d["Connected"].Value())
 		return
 	}
-	if *mode == "observe" {
+	if *mode == "power-trial" {
+		all, err := bluezObjects(c)
+		if err != nil {
+			panic(err)
+		}
+		d := all[peer]["org.bluez.Device1"]
+		adapter := all["/org/bluez/hci0"]["org.bluez.Adapter1"]
+		if d["Paired"].Value() != true || d["Bonded"].Value() != true || adapter["Powered"].Value() != true || adapter["Pairable"].Value() != false {
+			fmt.Fprintln(os.Stderr, "POWER_TRIAL_PRECHECK_FAILED")
+			os.Exit(2)
+		}
+	}
+	if *mode == "observe" || *mode == "power-trial" {
 		mac, _ := net.ParseMAC(address)
 		stop, err := observeLink(mac)
 		if err != nil {
@@ -138,27 +150,34 @@ func main() {
 		panic(e)
 	}
 	defer b.Call("org.bluez.GattManager1.UnregisterApplication", 0, root)
-	ap := dbus.ObjectPath("/pairing_trial_agent")
-	if e = c.Export(&pairAgent{peer: peer}, ap, "org.bluez.Agent1"); e != nil {
-		panic(e)
+	if *mode != "power-trial" {
+		ap := dbus.ObjectPath("/pairing_trial_agent")
+		if e = c.Export(&pairAgent{peer: peer}, ap, "org.bluez.Agent1"); e != nil {
+			panic(e)
+		}
+		am := c.Object("org.bluez", "/org/bluez")
+		if e = am.Call("org.bluez.AgentManager1.RegisterAgent", 0, ap, "KeyboardDisplay").Err; e != nil {
+			panic(e)
+		}
+		defer am.Call("org.bluez.AgentManager1.UnregisterAgent", 0, ap)
+		if e = am.Call("org.bluez.AgentManager1.RequestDefaultAgent", 0, ap).Err; e != nil {
+			panic(e)
+		}
+		fmt.Println("AGENT_READY KeyboardDisplay")
 	}
-	am := c.Object("org.bluez", "/org/bluez")
-	if e = am.Call("org.bluez.AgentManager1.RegisterAgent", 0, ap, "KeyboardDisplay").Err; e != nil {
-		panic(e)
-	}
-	defer am.Call("org.bluez.AgentManager1.UnregisterAgent", 0, ap)
-	if e = am.Call("org.bluez.AgentManager1.RequestDefaultAgent", 0, ap).Err; e != nil {
-		panic(e)
-	}
-	fmt.Println("AGENT_READY KeyboardDisplay")
 	duration := 110 * time.Second
 	if *mode == "pair" {
 		duration = 80 * time.Second
+	}
+	if *mode == "power-trial" {
+		duration = 65 * time.Second
 	}
 	if e = advertise(duration, func() {
 		switch *mode {
 		case "arrow":
 			runArrowWindow(c, ch, peer, report, duration)
+		case "power-trial":
+			runPowerWindow(c, ch, peer, report, duration)
 		case "observe":
 			fmt.Println("OBSERVE_ONLY_NO_INPUT")
 			time.Sleep(duration)
@@ -414,6 +433,58 @@ func bluezObjects(c *dbus.Conn) (map[dbus.ObjectPath]map[string]map[string]dbus.
 	defer cancel()
 	err := c.Object("org.bluez", "/").CallWithContext(ctx, "org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).Store(&all)
 	return all, err
+}
+
+func runPowerWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, duration time.Duration) {
+	eligible := func() bool {
+		if !r.subscribed.Load() {
+			return false
+		}
+		all, err := bluezObjects(c)
+		if err != nil {
+			return false
+		}
+		var connected []string
+		for path, ifaces := range all {
+			if ifaces["org.bluez.Device1"]["Connected"].Value() == true {
+				connected = append(connected, string(path))
+			}
+		}
+		d := all[peer]["org.bluez.Device1"]
+		return arrowAllowed(r.subscribed.Load(), d["Paired"].Value() == true && d["Bonded"].Value() == true, string(peer), connected)
+	}
+	until := time.Now().Add(duration)
+	for time.Now().Before(until) {
+		if !eligible() {
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		fmt.Println("POWER_READY_CHECK_AWAKE")
+		armed := make(chan bool, 1)
+		go func() { s := bufio.NewScanner(os.Stdin); armed <- s.Scan() && s.Text() == "POWER_AWAKE_VERIFIED" }()
+		select {
+		case ok := <-armed:
+			if !ok || !eligible() {
+				fmt.Println("POWER_NOT_SENT_GATE_CHANGED")
+				return
+			}
+		case <-time.After(6 * time.Second):
+			fmt.Println("POWER_NOT_SENT_NO_AWAKE_CONFIRMATION")
+			return
+		}
+		err := keyboardReport(0x66, func(v []byte) error {
+			return c.Emit(ch, "org.freedesktop.DBus.Properties.PropertiesChanged", "org.bluez.GattCharacteristic1", map[string]dbus.Variant{"Value": dbus.MakeVariant(v)}, []string{})
+		}, func() { time.Sleep(125 * time.Millisecond) })
+		if err != nil {
+			fmt.Println("POWER_EMIT_ERROR")
+		} else {
+			fmt.Println("POWER_SIGNAL_EMITTED")
+		}
+		// Give BlueZ time to process the release and allow the observed link to settle.
+		time.Sleep(8 * time.Second)
+		return
+	}
+	fmt.Println("POWER_NOT_SENT_NO_ELIGIBLE_SUBSCRIPTION")
 }
 
 func runArrowWindow(c *dbus.Conn, ch dbus.ObjectPath, peer dbus.ObjectPath, r *arrowReport, duration time.Duration) {

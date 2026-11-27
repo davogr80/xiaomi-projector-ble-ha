@@ -41,6 +41,19 @@ python3 mac/pair.py --check-config
 3. `HOGP_SUBSCRIBED` significa suscripción; `ARROW_SIGNAL_EMITTED` significa emisión local. Solo `getevent -lt` en Android mostrando `KEY_RIGHT DOWN`/`UP` o una reacción visible inequívoca verifica recepción. ADB no debe inyectar ninguna tecla. Lee ambos extremos para verificar persistencia; `PI_PAIRED_PEER` solo comprueba el lado BlueZ.
 4. Antes y después comprueba `Powered: yes`, `Pairable: no` y cero anuncios de prueba. El lanzador restablece `Pairable` y borra el binario temporal; el anuncio tiene duración acotada incluso si falla la limpieza. Tras una interrupción, comprueba el adaptador por separado. Si abriste SSH temporalmente, retira la autorización usada y verifica que el puerto queda cerrado.
 
+## Ensayo de Power por BLE (experimental, no desplegado)
+
+No uses el interruptor ni un comando ADB como sustituto de esta prueba. Verifica primero que el proyector está despierto (`dumpsys power`: `Awake` y pantalla `ON`), que ambos lados conservan el vínculo y que tienes disponible un método de encendido BLE ya verificado. `mac/pair.py` no ejecuta el ciclo ni expone este modo. En el host HAOS, con el binario compilado, `XIAOMI_BLE_PEER` configurado y acceso administrativo temporal ya autorizado:
+
+```sh
+./hogp-local-pair --check-host
+./hogp-local-pair --mode power-trial
+```
+
+Este modo no habilita `Pairable`, no registra agente de alta y no solicita PIN. Registra el mismo GATT y un anuncio de duración acotada. Exige suscripción activa y que el proyector vinculado sea el único dispositivo conectado al adaptador. No desconecta para provocar una suscripción. Si aparece `POWER_READY_CHECK_AWAKE`, el operador o un lanzador local que acaba de comprobar `Awake` y `ON` puede responder `POWER_AWAKE_VERIFIED` por la entrada estándar en un máximo de seis segundos. Si no se obtiene una lectura válida o cambia el destinatario, no enviar nada. El modo intenta una sola pulsación y liberación, sin retransmitir. `POWER_SIGNAL_EMITTED` no garantiza recepción ni reposo.
+
+Para verificar el ciclo, observa `KEY_POWER` en Android sin inyectarlo, confirma reposo con pantalla apagada y estado `Asleep` o, si se apaga la red, con pérdida de TCP/ICMP desde un estado inicial despierto. Solo tras verificar reposo cuenta **120 segundos**; si sigue dormido, invoca el script BLE de despertar previamente verificado y espera `Awake` y `ON`. Tras el arranque vuelve a comprobar ambos vínculos, si aparece de nuevo la Pi como cliente HID y si se pidió un PIN. El método de wake probado restaura el adaptador, pero lo reinicializa temporalmente: anótalo al interpretar una posible pérdida de enlace. Si no hubo envío o no se verificó reposo, no se dispara wake. Nunca cortar la alimentación.
+
 Para ejecutar las pruebas puras en macOS: `go test -v arrow_gate.go arrow_gate_test.go link_metadata.go link_metadata_test.go`. En Linux, `go test -v ./...` incluye asimismo las de validación de configuración y emparejamiento. Las pruebas unitarias no cambian Bluetooth.
 
 No se publican valores de autenticación, claves, vínculos, configuraciones reales, APK, trazas brutas ni lógica de wake. Los modos del repositorio son experimentales; no hay servicio HA de control ni apagado BLE desplegado. Mantén el encendido BLE existente y el apagado ADB como rutas separadas.

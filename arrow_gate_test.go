@@ -6,6 +6,17 @@ import (
 	"testing"
 )
 
+func TestPowerReport(t *testing.T) {
+	var reports [][]byte
+	err := keyboardReport(0x66, func(report []byte) error {
+		reports = append(reports, append([]byte(nil), report...))
+		return nil
+	}, func() {})
+	if err != nil || len(reports) != 2 || !bytes.Equal(reports[0], []byte{0, 0, 0x66, 0, 0, 0, 0, 0}) || !bytes.Equal(reports[1], make([]byte, 8)) {
+		t.Fatalf("want exactly Power then release; got %x (%v)", reports, err)
+	}
+}
+
 func TestArrowGate(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
