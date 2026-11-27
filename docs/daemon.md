@@ -207,29 +207,55 @@ icono ausente y el fallo de reconexión sigue **sin demostrar**: puede ser solo
 clasificación de UI o puede señalar un perfil incompleto, pero ninguna de las
 dos cosas se deduce de los datos actuales.
 
-## 7. Despliegue mínimo reversible (fase posterior, no ejecutado)
+## 7. Despliegue real y límites (2026-11-27)
 
-Requisitos previos que **no** están verificados: root en el host HAOS,
-persistencia de `/etc/systemd/system` y `/data` a través de actualizaciones,
-acceso a `/dev` HCI y que `bluetoothd` siga siendo dueño del adaptador.
+Verificado en el host HAOS 18.5 (Raspberry Pi 5): root temporal, sockets HCI
+(`HCI_SOCKET_OK`), D-Bus y `/mnt/data` persistentes. El binario se copió a
+`/mnt/data/hogpd-live-20261127/` y se arrancó como **unidad transitoria** de
+systemd (no hay fichero de unidad instalado):
 
-1. Copiar el binario ARM64 al host (p. ej. `/data/hogpd/hogp-local-pair`) y
-   ejecutarlo **en primer plano** con `--mode inspect` y luego `--mode daemon`.
-2. Verificar `curl /state`: `bonded=true`, `gatt_registered=true`,
-   `advertising=true`, `blocked` vacío o `not_subscribed`.
-3. Prueba física de una sola flecha con el proyector despierto y el asistente
-   cerrado: `POST /key {"name":"right"}`; éxito = foco se mueve y el mando
-   original sigue funcionando. Sin Power.
-4. Solo si funciona, crear unidad systemd `Restart=always`,
-   `After=bluetooth.service`, usuario root, `ExecStart=… --mode daemon`.
-5. **Rollback**: `systemctl disable --now hogpd`; borrar unidad y binario;
-   confirmar que el vínculo sigue `Bonded: yes` y que los modos antiguos
-   (`pair-keys`, `pair-power`) siguen disponibles. El tag
-   `pre-fix-20261127-f5f571f` y la rama `fix/p0-robustez` no se tocan.
+```sh
+systemd-run --unit=hogpd-test --collect \
+  --property=WorkingDirectory=/mnt/data/hogpd-live-20261127 \
+  --property=StandardOutput=append:/mnt/data/hogpd-live-20261127/daemon.log \
+  --property=StandardError=append:/mnt/data/hogpd-live-20261127/daemon.log \
+  --setenv=XIAOMI_BLE_PEER=... \
+  /mnt/data/hogpd-live-20261127/hogp-local-pair --mode daemon --api 127.0.0.1:8765
+```
 
-Criterio de NO-GO: bucle `reason=0x13`, pérdida del vínculo en Android, o
-`/state` sin `subscribed` tras la ventana acordada. En ese caso se para el
-daemon y se vuelve al rollback; no se repite el alta automáticamente.
+Motivo: `dropbear.service` mata todo su cgroup al cerrar el SSH temporal; un
+`setsid`/`nohup` desde esa sesión muere con él. La unidad transitoria sobrevive
+al cierre de SSH, pero **no sobrevive a un reinicio del host**; no es una
+instalación permanente. Rollback: `systemctl stop hogpd-test.service`, borrar
+`/mnt/data/hogpd-live-20261127`, retirar la clave SSH temporal y verificar que
+el vínculo sigue `Bonded: yes`. No se toca el mando original.
+
+### 7.1 Arnés ADB de laboratorio (separado del producto)
+
+`tools/lab/adb_observe.sh` solo lee `dumpsys bluetooth_manager` y `logcat`
+(ACL/BOND/HID) y enmascara direcciones. **No** se importa desde Go, no lo usa
+el daemon/API y no forma parte de la solución: la integración final no puede
+depender de ADB. No se usó para inyectar teclas, Power ni reset de Bluetooth.
+
+### 7.2 Evidencia real del alta (no hipótesis)
+
+- Alta con PIN por FIFO 0600: `HOGPD_PASSKEY_REQUIRED`,
+  `HOGPD_PASSKEY_SUBMITTED`, `HOGPD_COMMISSION_END reason=bonded bonded=true`.
+- `HOGPD_HOGP_SUBSCRIBED` y `HOGPD_READY_FOR_KEYS`; `keys_accepted=0` (no se
+  envió ninguna flecha).
+- Android 6.0.1: `ACL_CONNECTED` 22:44:40, dispositivo HID de entrada creado
+  22:44:51, `ACL_DISCONNECTED` 22:45:24. El Pi sigue en `HidService`
+  (`state=0`) y el vínculo `Bonded=yes`: **Android no borró el alta**.
+- Desconexión: el controlador local envió `Disconnect` (reason 0x13) ~4 s
+  después de `READY_FOR_KEYS`. No hay panic ni OOM del daemon. **Hipótesis, no
+  hecho**: BlueZ cierra el enlace cuando Android termina el flujo de alta y
+  deja el cliente GATT; no se ha demostrado la causa exacta.
+- Sin reconexión automática en ~10 min: Android no inicia `ACL_CONNECTED`.
+  **Hipótesis**: su host HID no escanea fuera de la UI de ajustes/alta. Falta
+  la prueba de reconnection sin `ADD_REMOTE`.
+
+Criterio de NO-GO se mantiene: bucle de desconexión, pérdida del vínculo en
+Android o `/state` sin `subscribed` tras la ventana acordada.
 
 **Fuera del primer ensayo:** si `bluetoothd` se reinicia durante la prueba, el
 daemon detecta el cambio de owner, retira el anuncio y queda bloqueado
@@ -256,16 +282,18 @@ El encendido BLE existente y el apagado por ADB se mantienen intactos.
 
 ## 9. Verificación de este entregable
 
-Ejecutada en macOS (portable) y compilación cruzada Linux/ARM64; sin hardware,
-sin ADB, sin SSH, sin pairing:
+Ejecutada en macOS (portable) y compilación cruzada Linux/ARM64; pruebas de
+hardware separadas:
 
-- `go test -race` de la suite nueva: 29 tests, PASS, incluidos `refresh` real
-  con D-Bus inyectado (sin panic de doble unlock), enlace preexistente con
-  generación 0, reinicio de BlueZ y monitor HCI muerto.
+- `go test -race` de la suite portable + commissioning: 32 tests, PASS,
+  incluidos anuncio sin bond, rechazo de métodos ciegos, FIFO de PIN y
+  `refresh` con D-Bus inyectado.
 - `GOOS=linux GOARCH=arm64 go vet ./...`: limpio.
 - `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false`:
   OK; binario ELF64 aarch64, SHA-256
-  `c9868cb26dd37afb4d1e4d24d9b704f15cc6fea03482948f5ef1bac0366dab4c`.
-- `go test -c` cruzado: binario de tests ARM64 generado.
-- Suite Go existente (`arrow_gate`, `link_metadata`) y 19 tests Python: OK.
-- `gofmt` limpio y `git diff --check` sin errores.
+  `472a82a4bcb324ddfb4573b4a821dee5bebafa629ad134dad07ef96f20320146`.
+- `gofmt` limpio.
+- Hardware: alta confirmada con PIN, suscripción HOGP observada, vínculo
+  Android conservado; reconexión autónoma **no demostrada**. El fingerprint
+  `e3b0c44298fc1c14` es el hash de entrada vacía: **no prueba** estabilidad de
+  layout.
