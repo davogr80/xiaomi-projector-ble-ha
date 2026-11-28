@@ -1,0 +1,42 @@
+# Ejemplo para HA Core. Copia las entradas en las secciones correspondientes.
+rest_command:
+  hogpd_quiet:
+    url: http://127.0.0.1:8765/quiet
+    method: POST
+    content_type: application/json
+    headers:
+      X-Hogpd-Token: !secret hogpd_token
+    payload: '{"seconds":90}'
+    timeout: 5
+  hogpd_state:
+    url: http://127.0.0.1:8765/state
+    method: GET
+    timeout: 5
+
+script:
+  hogpd_prepare_start:
+    alias: Preparar silencio HOGP antes del encendido
+    sequence:
+      - action: rest_command.hogpd_quiet
+        response_variable: hogpd_quiet
+      - if: >-
+          {{ hogpd_quiet.get('status') != 200
+             or hogpd_quiet.get('content') is not mapping
+             or hogpd_quiet.content.get('ok') is not sameas true }}
+        then:
+          - stop: "HOGPD rechazó /quiet"
+            error: true
+      # /quiet arma el temporizador. El daemon aplica la retirada en su bucle de 1 s.
+      - delay:
+          seconds: 2
+      - action: rest_command.hogpd_state
+        response_variable: hogpd_state
+      - if: >-
+          {{ hogpd_state.get('status') != 200
+             or hogpd_state.get('content') is not mapping
+             or hogpd_state.content.get('advertising') is not sameas false
+             or hogpd_state.content.get('quiet_seconds') is not integer
+             or hogpd_state.content.quiet_seconds <= 0 }}
+        then:
+          - stop: "HOGPD no reporta una ventana activa con el anuncio desactivado"
+            error: true

@@ -1013,112 +1013,99 @@ Siete pruebas de campo, alineadas con la lista E1–E7 de Codex:
 - **E7** — Add-on instalado a mano, HA alcanza `127.0.0.1:8765` con
   `host_network: true` y el arranque del add-on no rompe el bond.
 
-Siguen **sin implementar** (requieren hardware o decisión de producto):
-propuesta 2 de Codex (integración real de HA/add-on más allá del esqueleto) y
-S2/S3/S4 (re-alta acotada, recuperación automática y demás cambios de
-emparejamiento). El add-on de §7.11 es un esqueleto sin probar.
+#### Matriz de seguimiento de `4ef345d`
 
-## 7.11 Esqueleto del add-on de HA (`addon-hogpd/`, Camino A de Codex) — SIN PROBAR
+| Pendiente | Estado | Evidencia o siguiente paso |
+|---|---|---|
+| Split Linux/macOS | Implementado en main | `hci_linux.go` y `hci_stub.go`; suite portable con race y build cruzado ARM64. |
+| Contador SMP y `peer_rebond_suspected` (S5) | Implementado en main | `link_metadata.go`, `daemon_runtime.go` y `daemon_observability_test.go`. En campo, E2. |
+| Backoff de anuncio | Implementado en main | `daemon_monitor.go` y pruebas sintéticas de `daemon_observability_test.go`. En campo, E3. |
+| `POST /quiet` (S1) | Implementado en main | `daemon_api.go`, `daemon_api_test.go` y `daemon_observability_test.go`. En campo, E4. |
+| Add-on base (Camino A) | Implementado en main | `config.yaml`, `Dockerfile`, `run.sh` y pruebas en `addon_test.go`. Imagen y arranque requieren campo. |
+| `pairing_method` | Implementado en main, versión 0.2.3 | `passkey` es el valor predeterminado y `justworks` exige selección explícita y ventana de alta. Pruebas en `daemon_commission_test.go` y `addon_test.go`. |
+| Propuesta 2, configuración de HA Core | Implementado offline | §8 aporta un ejemplo de REST y una secuencia previa al encendido que verifica la respuesta y el estado. |
+| Propuesta 2, integración con el encendido real | Requiere campo y decisión | E7 para verificar acceso desde Core y E4 para comprobar el silencio. Después, elegir la secuencia de encendido existente donde insertar el paso y confirmar el tratamiento de fallos. |
+| S2 | No implementado, requiere especificación y decisión | Las fuentes agrupan S2/S3/S4. No asignan una operación concreta a S2. |
+| S3 | No implementado, requiere especificación y decisión | Las fuentes no identifican qué fallo activa S3 ni su alcance. |
+| S4 | No implementado, requiere especificación y decisión | Las fuentes no especifican qué política de emparejamiento corresponde a S4. |
+| E1–E7 | Requiere campo | Las siete pruebas anteriores quedan pendientes de un ensayo autorizado. |
 
-**Estado: esqueleto creado y verificado solo offline. La imagen no se ha
-construido (el Mac no tiene Docker) y el add-on no se ha instalado en HAOS. Nada
-de esta sección está validado contra hardware.** No se abrió SSH al host.
+`ee35a9d` identifica la **Propuesta 2** como integración real de HA más allá del
+add-on base. §7.10.4 aporta la coordinación con `/quiet` y §8 pide comprobar el
+transporte y tratar fallos de la API. El commit `977f6a5` aporta el empaquetado
+del Camino A. El historial y la nota de Obsidian «Xiaomi MiProjLAS2 - daemon
+persistente y alta BLE», consultada en lectura, solo describen S2/S3/S4 en
+conjunto como re-alta acotada, recuperación automática y cambios de
+emparejamiento. `f8743e5` documenta el bloqueo tras cambio de propietario de
+BlueZ o caída del monitor, pero no lo asigna a un número de propuesta.
+El siguiente paso es recuperar la propuesta original o acordar, por escrito,
+el disparador, alcance, consentimiento y condición de parada de cada medida.
+La pérdida del bond descrita en §7.9 y el ciclo de BlueZ requieren evidencia de
+campo antes de decidir una recuperación.
 
-Se eligió el directorio **`addon-hogpd/`** y se añadió `repository.yaml` en la
-raíz del repo para que la carpeta pueda registrarse como repositorio local de
-add-ons.
+## 7.11 Add-on de HA (`addon-hogpd/`, Camino A)
 
-### 7.11.1 Contenido
+El empaquetado está en main. El historial de §7.10 y la nota externa reflejan
+el esqueleto 0.2.0. A partir de `4ef345d`, el add-on está en 0.2.3 y su
+instalación, arranque y comportamiento en HAOS siguen pendientes de validación.
 
-- `addon-hogpd/config.yaml`: nombre, `slug: hogpd`, `version: 0.2.0` (idéntica a
-  `daemonVersion`; debe ser semver válido para HA), `arch: [aarch64]`,
-  `startup: services`, `boot: auto`, `init: true` (s6-overlay), y las tres
-  claves del Camino A: `host_network: true`, `host_dbus: true`,
-  `full_access: true`. Opciones mínimas: `peer` (MAC, obligatoria de facto),
-  `api` (`127.0.0.1:8765`), `token` (password), `commission` (false) y
-  `commission_window` (1..60 min, 5 por defecto).
-- `addon-hogpd/Dockerfile`: parte de `ghcr.io/home-assistant/aarch64-base:3.20`,
-  **no compila Go** (la base no lo trae): copia el binario ya compilado
-  `hogpd-local-pair` a `/usr/bin/hogpd` y `run.sh` a
-  `/etc/services.d/hogpd/run`. `CMD ["/init"]`.
-- `addon-hogpd/run.sh`: lee las opciones con `bashio`, exporta
-  `XIAOMI_BLE_PEER`/`HOGPD_TOKEN`, arranca
-  `hogpd --mode daemon --api …` y **solo** añade `--commission
-  --commission-window …` si `commission` es `true`. La ventana de alta sigue
-  siendo explícita; nunca borra vínculos.
-- `addon-hogpd/build.sh`: compila con el mismo comando de §5 y copia el ELF a
-  `addon-hogpd/hogpd-local-pair` (ignorado por git), que es lo que espera el
-  contexto de build del add-on.
-- `addon-hogpd/README.md`: qué es, estado real, opciones, construcción,
-  instalación manual como repositorio local y el **Paso 0**.
+### 7.11.1 Contenido en 0.2.3
 
-### 7.11.2 Verificación offline ejecutada
+- `config.yaml` declara `aarch64`, `init: false` (s6 como PID 1),
+  `host_network: true`, `host_dbus: true` y `full_access: true`. Las opciones
+  incluyen `peer`, `api`, `token`, `commission: false`,
+  `commission_window: 5` y `pairing_method: passkey`.
+- El `Dockerfile` usa un builder Go que obtiene `REPO_REF` y comprueba
+  `BUILD_VERSION`. La etapa final instala el binario y los scripts de s6.
+  `build.sh` queda como atajo de desarrollo.
+- `run.sh` pasa `--mode daemon --ha-addon` y añade opciones de emparejamiento
+  solo con alta explícita. Durante el alta por PIN, `POST /commission/pin`
+  entrega los seis dígitos cuando el agente los solicita.
+- [README del add-on](../addon-hogpd/README.md) describe las opciones y enlaza
+  el ejemplo para HA Core.
 
-```
-python3 -c "yaml.safe_load(...)"   -> config.yaml y repository.yaml válidos
-sh -n addon-hogpd/run.sh ; bash -n addon-hogpd/run.sh ; sh -n addon-hogpd/build.sh
-                                   -> sintaxis OK
-go test -race -run Addon ./...     -> 3 tests OK (addon_test.go)
-./addon-hogpd/build.sh             -> staged addon-hogpd/hogpd-local-pair
-cmp .build/hogp-local-pair addon-hogpd/hogpd-local-pair
-                                   -> idénticos, sha256 33405266…4a4b83
-file addon-hogpd/hogpd-local-pair  -> ELF 64-bit ARM aarch64, estático
-```
+### 7.11.2 Verificación offline
 
-`addon_test.go` fija por test que la versión del add-on y el label
-`io.hass.version` coinciden con `daemonVersion`, que `arch` es `aarch64`, que
-`host_network`/`host_dbus`/`full_access`/`init`/`startup` tienen los valores
-esperados, que `commission` está a `false` por defecto, que `run.sh` no activa
-`--commission` fuera del condicional y que `build.sh` usa el mismo comando y
-artefacto que §5.
+`addon_test.go` comprueba el contrato de empaquetado, versión y opciones de
+alta. La compilación cruzada verifica el binario Linux/ARM64. El build de la
+imagen, el arranque con s6 y los sockets y permisos en HAOS requieren campo.
 
-**No verificado:** `docker build` (no hay Docker en el Mac), arranque del
-contenedor, `--check-host` dentro del contenedor, instalación en HAOS y
-comportamiento del daemon como add-on. Queda pendiente del build real mañana
-junto al host.
+### 7.11.3 Paso 0 (E1)
 
-### 7.11.3 Paso 0 (primero de mañana, antes de cualquier otra prueba)
-
-Dentro del contenedor del add-on:
+En un ensayo autorizado, dentro del contenedor del add-on:
 
 ```sh
-docker exec addon_local_hogpd /usr/bin/hogpd --check-host
+docker exec addon_local_hogpd /usr/bin/hogpd --mode daemon --ha-addon --check-host
 # Debe imprimir HOST_MGMT_OK
 ```
 
-Si imprime `HOST_REQUIRED`, el contenedor no ve `/proc/1/comm` como `systemd` y
-el Camino A no sirve tal cual (habría que revisar el criterio de `--check-host`
-o el modo de despliegue). Sin MGMT no hay anuncio: **no seguir** con el resto.
+El sondeo abre y cierra el socket HCI MGMT. Si falla, revisar el error y los
+permisos antes de seguir con E2–E7.
 
 ### 7.11.4 Riesgos y dudas explícitas
 
-- La etiqueta `ghcr.io/home-assistant/aarch64-base:3.20` no se ha comprobado
-  contra la versión de HAOS del host; si el build falla, es lo primero a
-  ajustar.
-- `full_access: true` + `host_dbus: true` dan privilegios amplios. Aceptable
-  para una prueba controlada, no para producción sin revisión.
-- El builder de add-ons usa la carpeta como contexto: si
-  `addon-hogpd/hogpd-local-pair` no existe, el `COPY` falla. Es intencionado.
-- La ventana `--commission` dentro del add-on no tiene un camino cómodo para
-  introducir el PIN (FIFO dentro del contenedor); por eso queda desactivada por
-  defecto y su operación sigue pendiente.
-- El add-on no arregla la causa raíz de §7.9 (Android pierde el bond tras un
-  reinicio real): es transporte y empaquetado.
+La compatibilidad de la imagen base con el host y el acceso concedido por
+`full_access` y `host_dbus` requieren revisión en HAOS. El builder necesita
+red saliente para GitHub y las dependencias Go. La pérdida del bond al
+reiniciar el proyector sigue descrita en §7.9.
 
-## 8. Integración HA: fase separada
+## 8. Integración HA
 
-No está lista ni demostrada. La API escucha en loopback **del host**; el
-contenedor de HA puede no compartir esa red. Antes de afirmar nada hay que
-medir el transporte:
+[El ejemplo de configuración para HA Core](../addon-hogpd/ha-quiet.example.yaml)
+declara `GET /state`, `POST /quiet` y `script.hogpd_prepare_start`. La guía de
+[configuración del add-on](../addon-hogpd/README.md#configuración-de-ha-core-para-quiet)
+explica cómo insertar ese paso en la secuencia existente. El ejemplo pide
+90 s, comprueba la respuesta y consulta una vez el estado tras dar al bucle
+de anuncio dos segundos para aplicar el cambio.
 
-- ¿HA Core usa red de host en este HAOS? Comprobar desde el contenedor:
-  `curl -sS http://127.0.0.1:8765/state`.
-- Si no llega: socket UNIX + pequeño puente, o publicar en la interfaz LAN con
-  firewall y token (no implementado).
-- Solo entonces, un `rest_command`/script de HA que llame a `/key` y trate
-  409/503 como fallo visible, sin reintentos ciegos.
-
-El encendido BLE existente y el apagado por ADB se mantienen intactos.
+E7 debe comprobar `GET /state` desde **HA Core**. El add-on comparte la red
+del host y el daemon solo acepta un bind loopback. Si Core no alcanza ese
+loopback, el transporte sigue pendiente de decisión. E4 debe comprobar
+el anuncio real y contrastarlo con el log. En 0.2.3, tras un error de retirada
+MGMT, el estado local todavía puede mostrar `advertising: false`.
+`HOGPD_ADVERTISING_OFF_FAILED` invalida esa comprobación en campo.
+El control de teclas desde HA y su tratamiento de 409/503 siguen pendientes
+de una secuencia concreta y de la prueba E6.
 
 ## 9. Verificación de este entregable
 

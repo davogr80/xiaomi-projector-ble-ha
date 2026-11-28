@@ -12,7 +12,7 @@ del repo (`--mode daemon`) como servicio supervisado por s6. Con
 de modo que:
 
 - la API loopback queda en `127.0.0.1:8765` **del host** (no en la red del
-  contenedor), que es lo que espera un `rest_command` de HA Core;
+  contenedor), que puede usar un `rest_command` si HA Core comparte esa red (pendiente de E7);
 - el daemon ve `org.bluez` y los sockets HCI del host (los mismos que usaba la
   unidad transitoria `hogpd-test` de §7 del informe).
 
@@ -142,6 +142,43 @@ curl -s -X POST http://127.0.0.1:8765/quiet -H 'Content-Type: application/json' 
 
 Para introducir el PIN durante una ventana de alta, ver `POST /commission/pin`
 más arriba.
+
+## Configuración de HA Core para /quiet
+
+[El ejemplo YAML](ha-quiet.example.yaml) está pensado para el bind
+predeterminado `127.0.0.1:8765`. Si cambias el puerto loopback en `api`,
+actualiza ambas URL. Pon en `secrets.yaml` una entrada `hogpd_token` con
+el mismo valor que la opción `token` del add-on. Si elegiste dejar vacío el
+token, elimina el bloque `headers` del comando `hogpd_quiet`. Fusiona las
+entradas del ejemplo con las secciones `rest_command` y `script` de
+`configuration.yaml` o de los archivos que ya incluyas para esas secciones,
+sin duplicar las claves de primer nivel.
+
+En E7, ejecuta `rest_command.hogpd_state` desde las herramientas de
+desarrollador de **HA Core** y comprueba que devuelve HTTP 200 con el estado
+del daemon. Si la API no es accesible desde Core, detén la integración hasta
+resolver el transporte.
+
+Una vez verificado E7, el paso que se inserta inmediatamente antes de la
+acción de encendido existente es:
+
+```yaml
+- action: script.hogpd_prepare_start
+```
+
+La llamada directa espera a que termine el script. Conserva el tratamiento
+de errores predeterminado de HA para que un fallo detenga la secuencia.
+El script solicita 90 s, espera dos segundos y comprueba que el daemon
+reporte una ventana activa y el anuncio desactivado. E4 debe confirmar que
+se retira el anuncio en el controlador y que 90 s bastan para el arranque.
+Si aparece `HOGPD_ADVERTISING_OFF_FAILED`, el estado local de 0.2.3 puede
+indicar un anuncio apagado pese al fallo de retirada.
+
+El formato de las acciones y sus respuestas está documentado en
+[RESTful Command](https://www.home-assistant.io/integrations/rest_command/)
+y [Scripts](https://www.home-assistant.io/integrations/script/).
+El ejemplo se prueba offline con
+`python3 -m unittest -v test_ha_quiet_example` (PyYAML y Jinja2).
 
 ## Riesgos y pendientes conocidos
 
