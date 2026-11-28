@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,5 +78,230 @@ printf '%s' '<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>\n
 	}
 	if strings.Contains(text, "012345") {
 		t.Fatal("passkey must never be placed in an ADB command argument")
+	}
+}
+
+// adbReply is one canned answer from the fake ADB runner. A polling loop keeps
+// receiving the last reply, so a test can say "connect ok, then empty dumps"
+// without enumerating every iteration.
+type adbReply struct {
+	output []byte
+	err    error
+}
+
+// captureADBLogs redirects the daemon_adb.go log sink into a buffer so tests
+// can assert on HOGPD_ADB_* lines without polluting stdout.
+func captureADBLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	prev := adbLogf
+	adbLogf = func(format string, args ...any) {
+		fmt.Fprintf(buf, format+"\n", args...)
+	}
+	t.Cleanup(func() { adbLogf = prev })
+	return buf
+}
+
+// stubADB replaces the ADB runner for the duration of the test and returns a
+// pointer to the recorded argv of every call.
+func stubADB(t *testing.T, replies ...adbReply) *[][]string {
+	t.Helper()
+	calls := &[][]string{}
+	prev := adbRun
+	adbRun = func(_ context.Context, _ time.Duration, args ...string) ([]byte, error) {
+		*calls = append(*calls, args)
+		reply := replies[min(len(*calls), len(replies))-1]
+		return reply.output, reply.err
+	}
+	t.Cleanup(func() { adbRun = prev })
+	return calls
+}
+
+func TestReadPasskeyADBLogsConnectFailureWithoutDumping(t *testing.T) {
+	logs := captureADBLogs(t)
+	calls := stubADB(t, adbReply{err: fmt.Errorf("adb: failed to connect to '10.23.4.5:5555': Connection refused")})
+
+	if _, err := readPasskeyADB("10.23.4.5:5555", time.Second, nil); err == nil {
+		t.Fatal("a refused adb connect must fail the passkey read")
+	}
+	text := logs.String()
+	for _, want := range []string{"HOGPD_ADB_CONNECT_START target=10.23.4.5:5555", "HOGPD_ADB_CONNECT_FAILED", "Connection refused"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "HOGPD_ADB_DUMP_ATTEMPT") {
+		t.Fatalf("a failed connect must not attempt a dump:\n%s", text)
+	}
+	if strings.Contains(text, "HOGPD_ADB_CONNECT_OK") {
+		t.Fatalf("a refused connect must not log CONNECT_OK:\n%s", text)
+	}
+	if len(*calls) != 1 {
+		t.Fatalf("adb ran %d times, want only the connect: %v", len(*calls), *calls)
+	}
+}
+
+// android-tools can answer "failed to connect ..." on stdout with exit status
+// zero. That text is the only signal that the transport never came up, so the
+// diagnostic must surface it as a connect failure instead of polling forever.
+func TestReadPasskeyADBLogsConnectFailureFromStdout(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t, adbReply{output: []byte("failed to connect to '10.23.4.5:5555': Connection refused\n")})
+
+	if _, err := readPasskeyADB("10.23.4.5:5555", time.Second, nil); err == nil {
+		t.Fatal("adb refused the transport, the read must fail")
+	}
+	text := logs.String()
+	if !strings.Contains(text, "HOGPD_ADB_CONNECT_FAILED") || !strings.Contains(text, "Connection refused") {
+		t.Fatalf("stdout refusal must be logged as CONNECT_FAILED:\n%s", text)
+	}
+	if strings.Contains(text, "HOGPD_ADB_CONNECT_OK") || strings.Contains(text, "HOGPD_ADB_DUMP_ATTEMPT") {
+		t.Fatalf("refused transport must not be treated as connected:\n%s", text)
+	}
+}
+
+func TestReadPasskeyADBLogsEmptyDump(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: nil},
+	)
+
+	if _, err := readPasskeyADB("10.23.4.5:5555", 60*time.Millisecond, nil); err == nil {
+		t.Fatal("empty dumps must never yield a passkey")
+	}
+	text := logs.String()
+	for _, want := range []string{"HOGPD_ADB_CONNECT_OK", "HOGPD_ADB_DUMP_ATTEMPT n=1", "HOGPD_ADB_DUMP_EMPTY"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, text)
+		}
+	}
+}
+
+func TestReadPasskeyADBLogsDumpWithoutValidPasskey(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: []byte(`<hierarchy><node text="Pairing code"/><node text="123456"/><node text="654321"/></hierarchy>`)},
+	)
+
+	if _, err := readPasskeyADB("10.23.4.5:5555", 60*time.Millisecond, nil); err == nil {
+		t.Fatal("ambiguous dumps must never yield a passkey")
+	}
+	text := logs.String()
+	if !strings.Contains(text, "HOGPD_ADB_DUMP_NO_PASSKEY candidates=2") {
+		t.Fatalf("ambiguous dump must report the candidate count:\n%s", text)
+	}
+}
+
+func TestReadPasskeyADBLogsDumpFailure(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
+	)
+
+	if _, err := readPasskeyADB("10.23.4.5:5555", 60*time.Millisecond, nil); err == nil {
+		t.Fatal("failed dumps must never yield a passkey")
+	}
+	text := logs.String()
+	if !strings.Contains(text, "HOGPD_ADB_DUMP_FAILED") || !strings.Contains(text, "device offline") {
+		t.Fatalf("dump failure must carry the adb diagnostic:\n%s", text)
+	}
+}
+
+func TestReadPasskeyADBLogsPasskeyFoundWithoutLeakingIt(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="Pairing code"/><node text="123456"/></hierarchy>`)},
+	)
+
+	got, err := readPasskeyADB("10.23.4.5:5555", 2*time.Second, nil)
+	if err != nil || got != 123456 {
+		t.Fatalf("passkey read failed: err=%v", err)
+	}
+	text := logs.String()
+	if !strings.Contains(text, "HOGPD_ADB_PASSKEY_FOUND elapsed_ms=") {
+		t.Fatalf("success must log HOGPD_ADB_PASSKEY_FOUND:\n%s", text)
+	}
+	if strings.Contains(text, "123456") {
+		t.Fatalf("the passkey must never appear in logs:\n%s", text)
+	}
+}
+
+// The announced 60 s budget must be the effective budget: nothing inside the
+// poll may cut it short. A mocked adb that never exposes a passkey keeps the
+// reader busy until the deadline it was given.
+func TestReadPasskeyADBHonoursTheGivenDeadline(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: []byte(`<hierarchy><node text="Pairing"/></hierarchy>`)},
+	)
+
+	timeout := 250 * time.Millisecond
+	start := time.Now()
+	_, err := readPasskeyADB("10.23.4.5:5555", timeout, nil)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("no passkey was exposed, the read must time out")
+	}
+	if elapsed < timeout-50*time.Millisecond {
+		t.Fatalf("read gave up after %v, before its %v deadline", elapsed, timeout)
+	}
+	if strings.Contains(logs.String(), "HOGPD_ADB_PASSKEY_FOUND") {
+		t.Fatalf("no passkey was present, PASSKEY_FOUND must not be logged:\n%s", logs.String())
+	}
+}
+
+// In the field the peer drops the link and BlueZ then calls Agent1.Cancel,
+// which closes this channel. That is the real reason the poll ends at ~30 s
+// instead of at the announced 60 s.
+func TestReadPasskeyADBStopsOnCancel(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: []byte(`<hierarchy><node text="Pairing"/></hierarchy>`)},
+	)
+
+	cancel := make(chan struct{})
+	time.AfterFunc(20*time.Millisecond, func() { close(cancel) })
+	start := time.Now()
+	_, err := readPasskeyADB("10.23.4.5:5555", 5*time.Second, cancel)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("err=%v, want a cancellation", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("cancel took %v, the wait was not interruptible", elapsed)
+	}
+	if strings.Contains(logs.String(), "HOGPD_ADB_PASSKEY_FOUND") {
+		t.Fatalf("a cancelled read must not log PASSKEY_FOUND:\n%s", logs.String())
+	}
+}
+
+func TestRunADBReportsStderrDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb")
+	script := "#!/bin/sh\necho 'adb: device offline' >&2\nexit 1\n"
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	_, err := runADB(context.Background(), time.Second, "-s", "10.23.4.5:5555", "shell", "true")
+	if err == nil || !strings.Contains(err.Error(), "device offline") {
+		t.Fatalf("err=%v, stderr diagnostic was discarded", err)
+	}
+}
+
+func TestADBSanitizeRedactsSixDigitValues(t *testing.T) {
+	got := adbSanitize("pin 123456 for 10.23.4.5:5555")
+	if strings.Contains(got, "123456") {
+		t.Fatalf("six-digit value survived sanitising: %q", got)
+	}
+	if !strings.Contains(got, "10.23.4.5:5555") {
+		t.Fatalf("the diagnostic was over-redacted: %q", got)
 	}
 }
