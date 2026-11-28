@@ -53,7 +53,13 @@ func TestAddonConfigIsProvisionalAndMatchesDaemon(t *testing.T) {
 
 func TestAddonDockerfileAndRunScript(t *testing.T) {
 	dockerfile := readRepoFile(t, "addon-hogpd/Dockerfile")
-	requireMatch(t, dockerfile, `(?m)^COPY hogpd-local-pair /usr/bin/hogpd$`, "COPY del binario")
+	// El Dockerfile es multi-stage: el contexto de build de Supervisor es
+	// addon-hogpd/ (sin go.mod ni *.go), así que el stage builder clona el
+	// propio repo de GitHub y compila ahí, en vez de depender de un COPY
+	// local de un binario pre-compilado.
+	requireMatch(t, dockerfile, `(?m)^RUN git clone --depth 1 --branch "\$\{REPO_REF\}" "\$\{REPO_URL\}" \.$`, "clonado del repo en el builder")
+	requireMatch(t, dockerfile, `(?m)^RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build`, "build arm64 en el builder")
+	requireMatch(t, dockerfile, `(?m)^COPY --from=builder /out/hogpd-local-pair /usr/bin/hogpd$`, "COPY del binario compilado")
 	requireMatch(t, dockerfile, `(?m)^COPY run\.sh /etc/services\.d/hogpd/run$`, "COPY de run.sh")
 	requireMatch(t, dockerfile, `(?m)^CMD \["/init"\]$`, "CMD s6-overlay")
 	requireMatch(t, dockerfile, `io\.hass\.version="`+regexp.QuoteMeta(daemonVersion)+`"`, "label de versión")

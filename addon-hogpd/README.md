@@ -47,18 +47,32 @@ pendiente de resolver (no hay shell en el add-on por defecto).
 
 ## Construir el binario y la imagen
 
-```sh
-# 1) Compila Linux/ARM64 y deja el binario dentro de esta carpeta (ignorado por git)
-./addon-hogpd/build.sh          # imprime el sha256
+Desde 2026-11-28 el `Dockerfile` es multi-stage: el stage `builder`
+(`golang:1.26-alpine`) hace `git clone --depth 1 --branch "${REPO_REF}"` del
+propio repo y compila el binario ahí, y copia solo el binario resultante a la
+imagen final de HA. Esto respeta cómo construye Supervisor (el contexto de
+build de un add-on es su propia carpeta, `addon-hogpd/`, que no tiene `go.mod`
+ni los `*.go`): en vez de depender de un `COPY` desde la raíz del repo, el
+builder clona el código por su cuenta en build-time, así el add-on es
+instalable directamente desde GitHub sin pasos manuales ni binario
+pre-compilado.
 
-# 2) Imagen (contexto = esta carpeta, como hace el builder de HA)
+`REPO_URL` y `REPO_REF` son build-args (por defecto `main` del repo real);
+cambia `REPO_REF` a un tag o commit concreto si quieres fijar una versión en
+vez de seguir la rama en caliente.
+
+```sh
+# Build real en HAOS: lo hace Supervisor al instalar el add-on (ver abajo).
+# Para probar la compilación del binario localmente sin Docker:
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o /tmp/hogpd .
+
+# Si tienes Docker a mano, construir la imagen completa (contexto = esta carpeta):
 docker build -f addon-hogpd/Dockerfile -t local/hogpd-addon addon-hogpd
 ```
 
-El `Dockerfile` **no** compila Go: la imagen base oficial de HA no lo trae y el
-host de build no debe descargarlo. Por eso el binario tiene que estar ya en
-`addon-hogpd/hogpd-local-pair` (lo hace `build.sh`, que usa el mismo comando que
-README.md del repo).
+`addon-hogpd/build.sh` y el binario `hogpd-local-pair` que genera quedan solo
+como atajo de desarrollo para pruebas manuales fuera de Docker; **ya no son un
+requisito** para instalar desde GitHub.
 
 ## Instalación manual en HAOS (para la prueba de mañana)
 
@@ -69,8 +83,8 @@ daemon ya validado a mano en §7. El add-on **no** crea bonds por sí solo.
    `addons` del host HAOS. Con el add-on Samba, la ruta compartida `addons`
    aparece como `/addons` dentro de HAOS.
 2. Ajusta `addon-hogpd/config.yaml` (`peer`) o hazlo luego en la UI del add-on.
-   La imagen debe incluir el binario: ejecuta `./addon-hogpd/build.sh` antes de
-   copiar, o copia también `addon-hogpd/hogpd-local-pair`.
+   No hace falta compilar nada a mano: el `Dockerfile` clona el código y
+   compila el binario dentro de la imagen durante la instalación.
 3. HA → Ajustes → Add-ons → Tienda de add-ons → ⋮ → **Repositorios** →
    añade la carpeta/repo local → instala **HOGP Daemon Xiaomi (provisional)**.
    Por CLI: `ha addons install local_hogpd` (el slug puede variar; comprueba
@@ -108,9 +122,9 @@ curl -s -X POST http://127.0.0.1:8765/quiet -H 'Content-Type: application/json' 
   versión de HAOS del host; ajústala si el build falla.
 - `host_dbus: true` + `full_access: true` dan al add-on acceso amplio al host.
   Aceptable para una prueba controlada, no para producción sin revisar.
-- La instalación como repositorio local está documentada, pero el builder de HA
-  usa esta carpeta como contexto: si `hogpd-local-pair` no está presente, el
-  build falla con un error de `COPY`. Es intencionado (no se compila Go dentro).
+- El build necesita red saliente desde el host HAOS durante la instalación (el
+  stage `builder` hace `git clone` de GitHub y `go mod download`). Sin red, el
+  build falla en ese paso, no en un `COPY` de un binario ausente.
 - La ventana `--commission` dentro del add-on no tiene un camino cómodo para
   introducir el PIN (FIFO dentro del contenedor). Queda pendiente; por eso el
   add-on no la activa por defecto.
