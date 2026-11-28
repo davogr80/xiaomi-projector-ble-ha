@@ -81,21 +81,30 @@ exige `X-Hogpd-Token`; `/state` queda legible para sondeo local. Sin CORS.
 curl -s http://127.0.0.1:8765/state
 curl -s -X POST http://127.0.0.1:8765/key \
   -H 'Content-Type: application/json' -d '{"name":"right"}'
+# Silencio de anuncio (90 s por defecto) tras arrancar el proyector desde HA:
+curl -s -X POST http://127.0.0.1:8765/quiet \
+  -H 'Content-Type: application/json' -d '{"seconds":90}'
 ```
 
 `GET /state`:
 
 ```json
-{"version":"0.1.0-offline","bonded":true,"connected":true,"subscribed":true,
+{"version":"0.2.0","bonded":true,"connected":true,"subscribed":true,
  "advertising":false,"gatt_registered":true,"generation":7,"monitor_ok":true,
  "blocked":"","layout_fingerprint":"…","last_key":"right",
  "last_key_at":"2026-11-27T…Z","keys_accepted":1,"keys_rejected":0,
- "power_available":false}
+ "smp_failures":0,"peer_rebond_suspected":false,"power_available":false}
 ```
 
 `POST /key` acepta exactamente `{"name":"…"}` con
 `right|left|down|up|select|volume_up|volume_down|menu`. Campos extra, otro
 método, otro content-type o cuerpo > 512 bytes se rechazan.
+
+`POST /quiet` acepta cuerpo vacío, `{}` o `{"seconds":N}` (1..600; 90 por
+defecto) y devuelve `{"ok":true,"quiet_seconds":N}`. Solo aplaza el anuncio
+mientras la ventana siga viva: **no** desconecta, desuscribe ni toca bonds. Si
+llega con un enlace activo no cambia nada visible. `quiet_seconds` en `/state`
+indica el tiempo restante.
 
 | Resultado | HTTP | Cuerpo |
 |---|---|---|
@@ -114,16 +123,16 @@ La API **no encola**: si la puerta no está abierta en ese instante, rechaza.
 mkdir -p .build
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o .build/hogp-local-pair .
 
-# Pruebas portables (macOS/Linux; no tocan Bluetooth)
-go test -race gatt_layout.go advertising.go daemon_state.go daemon_keys.go \
-  daemon_api.go gatt_layout_test.go advertising_test.go daemon_state_test.go \
-  daemon_api_test.go
+# Suite completa con el detector de carreras en macOS: el codigo HCI/MGMT
+# Linux-only vive tras build tags, asi que el paquete entero compila en darwin.
+gofmt -l .            # debe quedar vacio
+go vet ./...
+go test -race ./...
 
-# Verificación cruzada
+# Verificación cruzada (binario de producción)
 GOOS=linux GOARCH=arm64 go vet ./...
-GOOS=linux GOARCH=arm64 go test -c -o /tmp/daemon-tests-arm64 \
-  gatt_layout.go advertising.go daemon_state.go daemon_keys.go daemon_api.go \
-  gatt_layout_test.go advertising_test.go daemon_state_test.go daemon_api_test.go
+GOOS=linux GOARCH=arm64 go test -c -o /tmp/daemon-tests-arm64 .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -o .build/hogp-local-pair .
 ```
 
 En el host HAOS (no en el complemento SSH), con `XIAOMI_BLE_PEER` definido:
@@ -860,6 +869,151 @@ vínculo en el lado Android en cada reinicio real** (`BondState` vuelve a 10/
 estado del advertising, y **no se puede corregir desde el daemon sin repetir el
 emparejamiento**, que requiere autorización explícita del operador y ventana
 `--commission`. No se implementó ningún cambio especulativo.
+
+## 7.10 Versión provisional 0.2.0: observabilidad SMP, backoff y `/quiet` (2026-11-28, sin hardware)
+
+**Estado: implementado y verificado solo en local. NADA de esta sección se ha
+probado contra el proyector, el host HAOS ni la Pi; es una versión provisional
+pendiente de validación en campo (ver E1–E7 al final).** No se abrió SSH, ADB ni
+ninguna conexión al host en esta ronda; todo el trabajo es código en el Mac.
+
+Origen: revisión de Codex sobre el estado de §7.9. Se implementaron solo las
+propuestas que no exigen hardware.
+
+### 7.10.1 Split por build tags (habilitar `go test -race` en macOS)
+
+Todo el código Linux-only (`AF_BLUETOOTH`, `SockaddrHCI`, `SYS_IOCTL`,
+`main()`, `managementSocket`, `request`, `observeLink`, `liveLEHandle`,
+`advertise`) vive ahora en `hci_linux.go` con `//go:build linux`.
+`hci_stub.go` (`//go:build !linux`) mantiene las mismas firmas
+(`managementSocket`, `request`, `observeLink`) devolviendo `HCI MGMT no
+disponible fuera de Linux`, y un `main()` que sale con
+`HOGPD_UNSUPPORTED_PLATFORM`. `main_pair_power.go` conserva solo el código
+D-Bus portable (agente de alta, `peerPath`, ventanas de teclas, `pnpValue`).
+
+Consecuencia: `go test -race ./...` cubre **todo** el paquete en darwin,
+incluidos `daemon.mu`, `linkObserver`, el `atomic.Bool` de `arrowReport`, el
+bucle de anuncio y `passkeyPending`. El binario de producción sigue siendo
+Linux/ARM64 y el stub no se compila en ese target.
+
+### 7.10.2 Observabilidad SMP (S5)
+
+- El observador HCI reconoce el CID fijo **6 (SMP)** además del 4 (ATT). Solo
+  cuentan los paquetes **recibidos** (`kind 5` = RX) del handle observado;
+  los fragmentos de continuación (PB=01) y otros handles se ignoran. Se
+  cuentan `0x01` (Pairing Request) y `0x05` (Pairing Failed). La carga útil no
+  se registra: como mucho se emite `SMP direction=RX handle=… opcode=… NOMBRE`.
+- `/state` añade `smp_failures` (acumulado desde el arranque, nunca se
+  reinicia) y `peer_rebond_suspected` (bool): `true` si hay **≥2** eventos
+  Pairing Request/Failed en los **últimos 60 s** y no ha habido `StartNotify`
+  desde entonces. Un `StartNotify` limpia la ventana (el peer superó el
+  emparejamiento), no los contadores. Esto describe exactamente el patrón de
+  §7.9 (`createBond` en bucle, `subscribed` siempre `false`).
+- Los eventos SMP observados **no** modifican `tracked`, `generation` ni la
+  puerta de emisión (hay test explícito de que el snapshot no cambia).
+
+### 7.10.3 Backoff de anuncio tras tormenta de reconexión
+
+Si los **últimos 3** enlaces completados duraron **< 2 s** cada uno, el daemon
+deja de anunciar durante **30 s** desde el último cierre. Un solo enlace
+≥ 2 s descarta el patrón. Mitiga el storm de §7.9 y los
+`ADVERTISING_FAILED`/`FLAGS_FALLBACK` intermitentes de §7.8 sin tocar el
+enlace, el bond ni la suscripción. `wantAdvertising()` sigue siendo la única
+política: el backoff solo la veta temporalmente.
+
+### 7.10.4 Ventana de silencio `POST /quiet` (S1, mitigación de H3)
+
+Endpoint loopback nuevo con el mismo filtro que `/key` (POST, JSON, token si
+`HOGPD_TOKEN`, ≤ 512 B, sin campos extra). Acepta cuerpo vacío, `{}` o
+`{"seconds":N}` con `1 ≤ N ≤ 600` (90 por defecto) y responde
+`{"ok":true,"quiet_seconds":N}`. Efecto: solo aplaza el anuncio hasta el final
+de la ventana (aditivo: una petición corta no acorta una larga). **Nunca**
+desconecta, desuscribe ni toca bonds; con un enlace activo no cambia nada.
+`/state` publica `quiet_seconds` mientras queda ventana.
+
+Uso previsto desde HA: llamar a `/quiet` justo después de iniciar el encendido
+del proyector, para que Android termine de arrancar sus servicios Bluetooth
+antes de que la Pi empiece a anunciarse.
+
+### 7.10.5 Versión
+
+`daemonVersion` pasa de `0.1.0-offline` a **`0.2.0`**: refleja que hay
+despliegue y pruebas en vivo documentadas (§7.1–§7.9) y, a la vez, que este
+código nuevo es provisional. Se eligió una versión semver limpia (`0.2.0`) y no
+`0.2.0-field-tested` porque el `version` del add-on de HA (§7.11) debe ser una
+versión válida y coincidir con esta constante.
+
+### 7.10.6 Verificación offline ejecutada (macOS, sin hardware)
+
+```
+gofmt -l .                                   -> vacío
+go vet ./...                                 -> limpio (darwin)
+go test -race ./...                          -> ok, 56 pruebas de nivel superior
+                                                (106 incluyendo subtests)
+GOOS=linux GOARCH=arm64 go vet ./...         -> limpio
+GOOS=linux GOARCH=arm64 go test -c -o /tmp/daemon-tests-arm64 .  -> compila
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
+  -o .build/hogp-local-pair .                -> ELF64 aarch64, estático
+git diff --check                             -> limpio
+```
+
+Binario de producción de esta ronda (provisional, **no desplegado**): SHA-256
+`53fa0d62a4227ce022ff9155b9c9e467ce1fb4f6045ecc9c6b97bec822dee268`.
+
+Tests nuevos, todos sin hardware:
+
+- `TestSMPCountersFromSyntheticFrames`: tramas HCI sintéticas (CID 6) para
+  Pairing Request/Failed, respuesta no contada, TX no contado, otro handle,
+  fragmento de continuación y observador sin enlace.
+- `TestPeerRebondSuspectedNeedsTwoRecentEvents`: ventana de 60 s con reloj
+  inyectado, limpieza por `StartNotify` y caducidad de eventos.
+- `TestAdvertisingBacksOffAfterReconnectStorm`: duraciones simuladas (2 cortos
+  no bastan, 3 sí, expira a los 30 s, un enlace largo descarta el patrón).
+- `TestQuietRoute`: default, `1..600`, token, content-type, cuerpo grande,
+  trailing data y que un rechazo no aplica la ventana.
+- `TestQuietWindowVetoesAdvertisingOnly`: el silencio veta el anuncio y no
+  toca `tracked`.
+- `TestStateExposesSMPObservability`: los campos nuevos están en el JSON y la
+  sospecha se limpia al suscribirse.
+
+### 7.10.7 Límites y dudas explícitas (no resueltas sin hardware)
+
+- El conteo SMP depende de que el monitor HCI reciba los paquetes RX del
+  handle observado; si el monitor muere, `monitor_ok=false` lo delata y la
+  puerta ya falla en cerrado.
+- `peer_rebond_suspected` es **información**, no bloquea nada: no cambia la
+  política de anuncio (a propósito, para no ampliar el alcance sin campo).
+- El backoff asume que los eventos `CONNECTED`/`DISCONNECTED` llegan; un enlace
+  preexistente al arrancar no inicia la cuenta de duración (no fue un fallo de
+  reconexión).
+- `/quiet` antes de que el daemon escuche no tiene efecto (HA debe reintentar o
+  llamarlo tras comprobar `/state`).
+- No se ha medido si 60 s / 2 s / 3 enlaces / 30 s son los umbrales correctos
+  para este Android; son los valores propuestos por Codex y quedan a la espera
+  de E3/E4.
+
+### 7.10.8 Pendiente para mañana (hardware)
+
+Siete pruebas de campo, alineadas con la lista E1–E7 de Codex:
+
+- **E1** — Dentro del contenedor del add-on (§7.11), `--check-host` debe
+  imprimir `HOST_MGMT_OK` antes de dar por bueno el Camino A.
+- **E2** — Con el bucle de §7.9 reproducido, `/state` debe mostrar
+  `smp_failures > 0` y `peer_rebond_suspected=true`.
+- **E3** — Tres reconexiones < 2 s deben dejar `advertising=false` durante
+  ~30 s (comprobar timestamps del log y `/state`).
+- **E4** — `POST /quiet` con 90 s antes del encendido: sin `ADVERTISING_ON`
+  durante la ventana y sin cambios en `bonded`/`generation`.
+- **E5** — Confirmar que la asimetría del bond tras reinicio real sigue
+  igual (estos cambios no la arreglan).
+- **E6** — Regresión de teclas tras un alta con `--commission`.
+- **E7** — Add-on instalado a mano, HA alcanza `127.0.0.1:8765` con
+  `host_network: true` y el arranque del add-on no rompe el bond.
+
+Siguen **sin implementar** (requieren hardware o decisión de producto):
+propuesta 2 de Codex (integración real de HA/add-on más allá del esqueleto) y
+S2/S3/S4 (re-alta acotada, recuperación automática y demás cambios de
+emparejamiento). El add-on de §7.11 es un esqueleto sin probar.
 
 ## 8. Integración HA: fase separada
 

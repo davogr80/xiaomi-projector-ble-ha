@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.1.0-offline"
+const daemonVersion = "0.2.0"
 
 // daemonOptions are the non-destructive runtime knobs. Nothing here can
 // create, remove or repair a bond.
