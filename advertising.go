@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 )
@@ -66,8 +67,31 @@ func advertisingData(ad, scanRsp []byte) []byte {
 	return out
 }
 
+// advFingerprint is a short, non-secret identifier of the advertising pair, so
+// a field log proves by itself whether the payload changed between runs.
+func advFingerprint(ad, scanRsp []byte) string {
+	sum := sha256.Sum256(append(append([]byte{}, ad...), scanRsp...))
+	return hex.EncodeToString(sum[:4])
+}
+
 func verifiedAdvData() []byte { b, _ := hex.DecodeString(verifiedAdvDataHex); return b }
 func verifiedScanRsp() []byte { b, _ := hex.DecodeString(verifiedScanRspHex); return b }
+
+// pairingAdvertisement optionally removes the Class of Device AD structure.
+func pairingAdvertisement(noCoD bool) (ad, scanRsp []byte) {
+	ad, scanRsp = verifiedAdvData(), verifiedScanRsp()
+	if noCoD {
+		for start := 0; start < len(ad); {
+			end := start + 1 + int(ad[start])
+			if ad[start+1] == 0x0d {
+				ad = append(ad[:start], ad[end:]...)
+				break
+			}
+			start = end
+		}
+	}
+	return ad, scanRsp
+}
 
 // advertisingTimeout reports the timeout the daemon requests (0 = none).
 func advertisingTimeout(params []byte) uint16 {

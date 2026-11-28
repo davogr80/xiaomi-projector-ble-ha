@@ -4,18 +4,25 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestLinkMetadata(t *testing.T) {
 	const handle = 0x0040
 	// Synthetic target, adapter=0, handle=0x0040. No pairing messages or keys.
 	peer := [6]byte{6, 5, 4, 3, 2, 1}
-	d := linkObserver{peer: peer}
+	d := linkObserver{peer: peer, reportOtherConnections: true}
 	mk := func(op byte, payload ...byte) []byte {
 		return append([]byte{op, 0, 0, 0, byte(len(payload)), 0}, payload...)
 	}
 	if msg := d.accept(mk(3, 0x3e, 19, 1, 0, handle, 0, 1, 0, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0)); !strings.Contains(msg, "CONNECTED") {
 		t.Fatalf("target connect not seen: %q", msg)
+	}
+	if msg := d.accept(mk(3, 0x3e, 19, 1, 0, 0x41, 0, 0, 1, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0)); msg != "CONNECTED_OTHER address_type=1" {
+		t.Fatalf("other peer connection not safely identified: %q", msg)
+	}
+	if !d.tracked || d.handle != handle {
+		t.Fatal("other peer connection altered the tracked target")
 	}
 	if msg := d.accept(mk(3, 5, 4, 0, 0x41, 0, 0x13)); msg != "" {
 		t.Fatalf("other handle leaked: %q", msg)
@@ -153,6 +160,21 @@ func TestConcurrentAcceptAndSnapshot(t *testing.T) {
 	wg.Wait()
 }
 
+func TestModeObservesHCI(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"pair", true}, {"observe", true}, {"pair-power", true},
+		{"keys", true}, {"pair-keys", true},
+		{"arrow", false}, {"daemon", false}, {"inspect", false},
+	} {
+		if got := modeObservesHCI(tc.mode); got != tc.want {
+			t.Errorf("modeObservesHCI(%q)=%v, want %v", tc.mode, got, tc.want)
+		}
+	}
+}
+
 func TestLinkOKRequiresSameLiveSubscribedGeneration(t *testing.T) {
 	live := linkState{handle: 0x40, tracked: true, generation: 7, monitorOK: true}
 	if !linkOK(live, 7, true) {
@@ -196,5 +218,68 @@ func TestGenerationIncrementsOnEachConnect(t *testing.T) {
 	d.accept(connect)
 	if d.generation.Load() == first {
 		t.Fatalf("generation did not advance on reconnect: stale subscriptions from the first connection would be trusted")
+	}
+}
+
+// The pair window's diagnosis depends on distinguishing "the peer never reached
+// the controller" from "the peer connected and we filtered the event". The
+// counter must therefore include failed attempts and other peers.
+func TestConnectionAttemptsCountsEveryLEConnectionEvent(t *testing.T) {
+	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}, reportOtherConnections: true}
+	mk := func(op byte, payload ...byte) []byte {
+		return append([]byte{op, 0, 0, 0, byte(len(payload)), 0}, payload...)
+	}
+	if got := d.connectionAttempts(); got != 0 {
+		t.Fatalf("contador inicial=%d", got)
+	}
+	// Other peer, status 0x3e (failed to be established).
+	if msg := d.accept(mk(3, 0x3e, 19, 1, 0x3e, 0x41, 0, 0, 1, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0)); msg != "LE_CONNECTION_FAILED status=0x3e" {
+		t.Fatalf("fallo de conexión ajeno no reportado: %q", msg)
+	}
+	if got := d.connectionAttempts(); got != 1 {
+		t.Fatalf("contador=%d tras un intento fallido", got)
+	}
+	// An unrelated LE meta subevent must not count as a connection attempt.
+	d.accept(mk(3, 0x3e, 19, 4, 0, 0x41, 0, 0, 1, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0))
+	if got := d.connectionAttempts(); got != 1 {
+		t.Fatalf("contador=%d tras un evento LE que no es de conexión", got)
+	}
+}
+
+func TestPairHeartbeatLineNamesTheMissingEvidence(t *testing.T) {
+	if got := pairHeartbeatLine(30*time.Second, 0); got != "PAIR_WINDOW elapsed_s=30 le_connections=0 NO_LE_ACTIVITY" {
+		t.Fatalf("latido sin actividad=%q", got)
+	}
+	if got := pairHeartbeatLine(45*time.Second, 2); got != "PAIR_WINDOW elapsed_s=45 le_connections=2" {
+		t.Fatalf("latido con actividad=%q", got)
+	}
+}
+
+// A failed HCI monitor means the count was never observed. Printing zero would
+// turn missing evidence into a field fact.
+func TestMissingMonitorIsNotAZeroCount(t *testing.T) {
+	if got := pairHeartbeatLineState(30*time.Second, 0, false); got != "PAIR_WINDOW elapsed_s=30 le_connections=unknown LE_COUNT_UNOBSERVED" {
+		t.Fatalf("latido no observado=%q", got)
+	}
+	if got := pairFinalLine(150*time.Second, 0, false); got != "PAIR_WINDOW_FINAL elapsed_s=150 le_connections=unknown LE_COUNT_UNOBSERVED" {
+		t.Fatalf("cierre no observado=%q", got)
+	}
+	d := linkObserver{}
+	d.monitorFailed.Store(true)
+	if _, known := d.connectionAttemptsState(); known {
+		t.Fatal("monitorFailed debe marcar el recuento como desconocido")
+	}
+	d = linkObserver{}
+	if n, known := d.connectionAttemptsState(); !known || n != 0 {
+		t.Fatalf("monitor vivo: n=%d known=%v, want 0 true", n, known)
+	}
+}
+
+func TestPairFinalLineReportsTheCountExplicitly(t *testing.T) {
+	if got := pairFinalLine(150*time.Second, 0, true); got != "PAIR_WINDOW_FINAL elapsed_s=150 le_connections=0 NO_LE_ACTIVITY" {
+		t.Fatalf("cierre sin actividad=%q", got)
+	}
+	if got := pairFinalLine(150*time.Second, 3, true); got != "PAIR_WINDOW_FINAL elapsed_s=150 le_connections=3" {
+		t.Fatalf("cierre con actividad=%q", got)
 	}
 }

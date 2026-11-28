@@ -55,6 +55,14 @@ func parseAndroidPasskeyXML(output []byte) (uint32, error) {
 	return passkey, err
 }
 
+// passkeyDialogResourceIDs are the resource ids the projector's pairing dialog
+// uses for the code. They are the same set the ADB harness in xiaomi_pin.py
+// matches, so a code inside the dialog wins over unrelated six-digit text on
+// screen; without them a background value would turn a readable PIN into
+// "ambiguous" and burn the window.
+var passkeyDialogResourceIDs = regexp.MustCompile(
+	`^(com\.android\.(tv\.)?settings|com\.xiaomi\.mitv\.settings):id/(pairing_key|pairing_code|pairing_pin|passkey|pin_code)$`)
+
 // parseAndroidPasskeyXMLCount is parseAndroidPasskeyXML plus the number of
 // distinct six-digit candidates it saw. The count is a safe diagnostic (it
 // tells "wrong screen" apart from "two codes on screen"); the values are not.
@@ -70,7 +78,8 @@ func parseAndroidPasskeyXMLCount(output []byte) (uint32, int, error) {
 	}
 	hierarchy := output[start : start+relEnd+len(rootEnd)]
 	decoder := xml.NewDecoder(bytes.NewReader(hierarchy))
-	candidates := make(map[uint32]struct{})
+	anyCandidate := make(map[uint32]struct{})
+	dialogCandidate := make(map[uint32]struct{})
 	for {
 		tok, err := decoder.Token()
 		if err == io.EOF {
@@ -83,29 +92,42 @@ func parseAndroidPasskeyXMLCount(output []byte) (uint32, int, error) {
 		if !ok || el.Name.Local != "node" {
 			continue
 		}
+		var text, resourceID string
 		for _, attr := range el.Attr {
-			if attr.Name.Local != "text" {
-				continue
-			}
-			text := strings.Map(func(r rune) rune {
-				if unicode.IsSpace(r) {
-					return -1
-				}
-				return r
-			}, attr.Value)
-			n, err := parsePasskeyDigits(text)
-			if err == nil {
-				candidates[uint32(n)] = struct{}{}
+			switch attr.Name.Local {
+			case "text":
+				text = attr.Value
+			case "resource-id":
+				resourceID = attr.Value
 			}
 		}
+		// The real dump carries the code with a separating space ("482 019").
+		text = strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return -1
+			}
+			return r
+		}, text)
+		n, err := parsePasskeyDigits(text)
+		if err != nil {
+			continue
+		}
+		anyCandidate[uint32(n)] = struct{}{}
+		if passkeyDialogResourceIDs.MatchString(resourceID) {
+			dialogCandidate[uint32(n)] = struct{}{}
+		}
 	}
-	if len(candidates) != 1 {
-		return 0, len(candidates), fmt.Errorf("UIAutomator did not expose one unambiguous passkey")
+	if len(dialogCandidate) == 1 {
+		for n := range dialogCandidate {
+			return n, len(anyCandidate), nil
+		}
 	}
-	for n := range candidates {
-		return n, len(candidates), nil
+	if len(dialogCandidate) == 0 && len(anyCandidate) == 1 {
+		for n := range anyCandidate {
+			return n, len(anyCandidate), nil
+		}
 	}
-	return 0, 0, fmt.Errorf("UIAutomator passkey missing")
+	return 0, len(anyCandidate), fmt.Errorf("UIAutomator did not expose one unambiguous passkey")
 }
 
 // sixDigits matches any run of six decimal digits so it can be redacted before
@@ -148,6 +170,21 @@ func adbConnectRefusal(output []byte) string {
 	return ""
 }
 
+// adbDumpCommand reads the UI hierarchy through a device-side temp file.
+// `uiautomator dump /dev/stdout` does not work on the MiProjLAS2 (Android
+// 6.0.1): that build only writes the XML to a real path and is then killed, so
+// a non-zero exit status does not mean the dump failed (verified on the
+// projector on 2026-11-28; the toybox `sed` of the same build is also broken,
+// which is why the extraction stays in Go and never uses sed). The command is
+// the same mktemp/0600/trap sequence the field-proven xiaomi_pin.py harness
+// uses: the file is created empty, so only this dump can fill it, and it is
+// removed on normal exit and on HUP/INT/TERM (adb timing out closes the device
+// shell with SIGHUP). The exit status is forced to zero so adb does not throw
+// away what cat already wrote.
+const adbDumpCommand = `umask 077; d=$(mktemp /data/local/tmp/hogpd-pin.XXXXXX 2>/dev/null) || d=/data/local/tmp/hogpd-pin.$$; ` +
+	`trap 'rm -f -- "$d"' EXIT; trap 'exit 1' HUP INT TERM; : > "$d" || exit 1; ` +
+	`uiautomator dump "$d" >/dev/null 2>&1; cat "$d" 2>/dev/null; exit 0`
+
 func runADB(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -156,7 +193,10 @@ func runADB(ctx context.Context, timeout time.Duration, args ...string) ([]byte,
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	if err != nil {
-		clear(output)
+		// stdout is returned alongside the error on purpose: on Android 6 the
+		// dump command can exit non-zero after cat already printed a complete
+		// hierarchy (the system kills uiautomator after writing the file). The
+		// caller parses what arrived and clears the buffer afterwards.
 		// adb's stderr is the only place that says *why* it failed
 		// ("unauthorized", "device offline", "connection refused"...). It is
 		// not secret, and dropping it left every field attempt blind.
@@ -167,14 +207,16 @@ func runADB(ctx context.Context, timeout time.Duration, args ...string) ([]byte,
 		if cmdCtx.Err() != nil {
 			detail = strings.TrimSpace(detail + " (timeout " + timeout.String() + ")")
 		}
-		return nil, fmt.Errorf("ADB command failed: %s", detail)
+		return output, fmt.Errorf("ADB command failed: %s", detail)
 	}
 	return output, nil
 }
 
 // readPasskeyADB connects only to the configured target and polls UIAutomator
-// until the pairing deadline. The hierarchy is streamed through stdout (not a
-// device file), parsed in memory, and its byte buffer is cleared immediately.
+// until the pairing deadline. On the MiProjLAS2 the hierarchy has to go through
+// a 0600 device-side temp file (see adbDumpCommand) because /dev/stdout is
+// broken on that firmware; the file is cat'ed back, parsed in memory, and the
+// byte buffer is cleared immediately.
 //
 // Every stage logs a HOGPD_ADB_* line: connect, each dump attempt, and whether
 // the dump was empty, unparseable or carried the passkey. The passkey value
@@ -239,22 +281,29 @@ func readPasskeyADB(target string, timeout time.Duration, cancel <-chan struct{}
 		}
 		attempt++
 		adbLogf("HOGPD_ADB_DUMP_ATTEMPT n=%d", attempt)
-		output, readErr := adbRun(ctx, min(adbCommandLimit, remaining), "-s", target, "shell", "uiautomator", "dump", "/dev/stdout")
+		output, readErr := adbRun(ctx, min(adbCommandLimit, remaining), "-s", target, "shell", adbDumpCommand)
 		switch {
-		case readErr != nil:
-			clear(output)
-			adbLogf("HOGPD_ADB_DUMP_FAILED n=%d detail=%q", attempt, adbDetail(readErr))
-		case len(bytes.TrimSpace(output)) == 0:
-			clear(output)
-			adbLogf("HOGPD_ADB_DUMP_EMPTY n=%d", attempt)
-		default:
+		case len(bytes.TrimSpace(output)) > 0:
+			// stdout wins over the exit status: on this firmware uiautomator
+			// writes the XML and is killed afterwards, so a non-zero status
+			// with a complete hierarchy is a success, not a failure.
 			passkey, candidates, parseErr := parseAndroidPasskeyXMLCount(output)
 			clear(output)
 			if parseErr == nil {
 				adbLogf("HOGPD_ADB_PASSKEY_FOUND elapsed_ms=%d", time.Since(started).Milliseconds())
 				return passkey, nil
 			}
-			adbLogf("HOGPD_ADB_DUMP_NO_PASSKEY candidates=%d n=%d detail=%q", candidates, attempt, adbDetail(parseErr))
+			detail := adbDetail(parseErr)
+			if readErr != nil {
+				detail = strings.TrimSpace(detail + " " + adbDetail(readErr))
+			}
+			adbLogf("HOGPD_ADB_DUMP_NO_PASSKEY candidates=%d n=%d detail=%q", candidates, attempt, detail)
+		case readErr != nil:
+			clear(output)
+			adbLogf("HOGPD_ADB_DUMP_FAILED n=%d detail=%q", attempt, adbDetail(readErr))
+		default:
+			clear(output)
+			adbLogf("HOGPD_ADB_DUMP_EMPTY n=%d", attempt)
 		}
 
 		pause := min(adbPollInterval, time.Until(deadline))

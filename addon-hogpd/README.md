@@ -81,10 +81,25 @@ Consulta el [contrato de la API del Supervisor](https://contributors.home-assist
   validación con el proyector real.
 - **`adb` (passkey autenticado y automático).** Conserva `KeyboardOnly` y el
   emparejamiento autenticado: durante `RequestPasskey`, el daemon conecta al
-  `adb_target` configurado y consulta `uiautomator dump /dev/stdout` hasta leer
-  un código de seis dígitos inequívoco o vencer el límite (máximo 60 s). El XML se
-  transmite por stdout, se analiza en memoria y su búfer se borra; no se crea
-  archivo temporal con el PIN, ni se registra, ni se envía por argv/FIFO/API.
+  `adb_target` configurado y, en cada intento, ejecuta en el proyector
+  `uiautomator dump <fichero temporal> ; cat <fichero> ; rm -f <fichero>` hasta
+  leer un código de seis dígitos inequívoco o vencer el límite (máximo 60 s).
+  El volcado a fichero es obligatorio en el MiProjLAS2 (Android 6.0.1):
+  `uiautomator dump /dev/stdout` no escribe nada útil allí y el proceso muere
+  después de volcar, así que un estado de salida distinto de cero **no** se
+  interpreta como fallo si el XML llegó. El XML se analiza en memoria y su
+  búfer se borra; el fichero remoto se crea con `mktemp` bajo `umask 077`
+  (0600), se vacía antes del volcado y se elimina al salir y ante
+  `HUP`/`INT`/`TERM`, de modo que un `adb` que agota su tiempo no deja el XML
+  en el proyector. Su contenido nunca se registra ni se envía por
+  argv/FIFO/API.
+  En este modo el FIFO 0600 sigue abierto en paralelo: si ADB no está
+  disponible (es lo observado en campo: `adb connect` del add-on offline) el
+  PIN que muestra la pantalla se puede entregar con `POST /commission/pin`, y
+  el log indica la vía con `HOGPD_PASSKEY_SOURCE source=adb|fifo`. El stdin no
+  forma parte del modo `adb`: es la vía del modo `passkey` y depende de que el
+  servicio herede el pipe del contenedor, algo que no está verificado dentro
+  de HAOS.
   El método sigue restringido al peer Bluetooth configurado y a la ventana de
   alta. Requiere depuración ADB por red activada, destino IPv4 privado `host:puerto`
   y que el proyector ya confíe en la clave ADB del add-on. La clave se guarda
@@ -92,8 +107,8 @@ Consulta el [contrato de la API del Supervisor](https://contributors.home-assist
   fija `HOME=/data`) con permisos restringidos y persiste entre reinicios.
   Si aún no confía en esa clave, Android puede exigir una autorización única
   en pantalla antes del alta; por tanto, no se puede prometer cero intervención
-  inicial. ADB/UIAutomator y la lectura del diálogo todavía no se han probado
-  con el hardware real.
+  inicial. La ruta ADB sigue sin probarse con el hardware real; la extracción
+  por fichero es la misma que funcionó por `androidtv.adb_command` el 27-11.
 
 Para enviar el PIN en modo `passkey`:
 

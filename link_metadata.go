@@ -27,6 +27,15 @@ const (
 
 const smpCID = 6
 
+func modeObservesHCI(mode string) bool {
+	switch mode {
+	case "pair", "observe", "pair-power", "keys", "pair-keys":
+		return true
+	default:
+		return false
+	}
+}
+
 // linkState is an immutable, coherent view of the observed connection.
 type linkState struct {
 	handle     uint16
@@ -49,12 +58,18 @@ func linkOK(s linkState, subGen uint64, subscribed bool) bool {
 // listening to anymore (reason 0x08 twice during the pre-send wait, then
 // POWER_SIGNAL_EMITTED regardless).
 type linkObserver struct {
-	mu            sync.Mutex
-	peer          [6]byte
-	handle        uint16
-	tracked       bool
-	generation    atomic.Uint64
-	monitorFailed atomic.Bool
+	mu                     sync.Mutex
+	peer                   [6]byte
+	handle                 uint16
+	tracked                bool
+	generation             atomic.Uint64
+	monitorFailed          atomic.Bool
+	reportOtherConnections bool
+
+	// leConnAttempts counts LE Connection Complete events (any peer, success or
+	// failure) seen in this process. In the pair window it is the only proof
+	// that Android reached the controller at all.
+	leConnAttempts uint64
 
 	// Reconnect-storm bookkeeping, guarded by mu. durations holds the last
 	// stormWindow completed link lifetimes in chronological order.
@@ -176,6 +191,61 @@ func (d *linkObserver) snapshot() linkState {
 	return linkState{handle: d.handle, tracked: d.tracked, generation: d.generation.Load(), monitorOK: !d.monitorFailed.Load()}
 }
 
+// connectionAttempts reports how many LE Connection Complete events (any peer,
+// success or failure) this process has seen. It is only meaningful while the
+// monitor is alive; use connectionAttemptsState when zero must be distinguished
+// from "not observed".
+func (d *linkObserver) connectionAttempts() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.leConnAttempts
+}
+
+// connectionAttemptsState reports the counter and whether the HCI monitor was
+// still healthy when it was read. A failed monitor makes the count unknown, not
+// zero: absence of an event is not evidence that no connection happened.
+func (d *linkObserver) connectionAttemptsState() (uint64, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.leConnAttempts, !d.monitorFailed.Load()
+}
+
+// pairHeartbeatLine renders the periodic report of the pair window. A zero
+// count after the advertisement is up is the field proof that the peer aborted
+// the bond before reaching the controller, which no Pi-side change can cause
+// or fix; it is printed instead of being inferred from silence.
+func pairHeartbeatLine(elapsed time.Duration, attempts uint64) string {
+	return pairHeartbeatLineState(elapsed, attempts, true)
+}
+
+// pairHeartbeatLineState is pairHeartbeatLine for a known or unknown counter.
+// `le_connections=unknown` is emitted when the HCI monitor failed: printing
+// zero there would fabricate evidence.
+func pairHeartbeatLineState(elapsed time.Duration, attempts uint64, known bool) string {
+	if !known {
+		return fmt.Sprintf("PAIR_WINDOW elapsed_s=%d le_connections=unknown LE_COUNT_UNOBSERVED", int(elapsed/time.Second))
+	}
+	line := fmt.Sprintf("PAIR_WINDOW elapsed_s=%d le_connections=%d", int(elapsed/time.Second), attempts)
+	if attempts == 0 {
+		line += " NO_LE_ACTIVITY"
+	}
+	return line
+}
+
+// pairFinalLine is the closing report of the pair window. Unlike the periodic
+// heartbeat it always prints (also on timeout or signal), so the field log ends
+// with an explicit count or an explicit unknown instead of relying on silence.
+func pairFinalLine(elapsed time.Duration, attempts uint64, known bool) string {
+	if !known {
+		return fmt.Sprintf("PAIR_WINDOW_FINAL elapsed_s=%d le_connections=unknown LE_COUNT_UNOBSERVED", int(elapsed/time.Second))
+	}
+	line := fmt.Sprintf("PAIR_WINDOW_FINAL elapsed_s=%d le_connections=%d", int(elapsed/time.Second), attempts)
+	if attempts == 0 {
+		line += " NO_LE_ACTIVITY"
+	}
+	return line
+}
+
 func (d *linkObserver) accept(b []byte) string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -241,8 +311,15 @@ func (d *linkObserver) accept(b []byte) string {
 			return fmt.Sprintf("LOCAL_DISCONNECT_COMMAND handle=0x%04x reason=0x%02x", d.handle, p[5])
 		}
 	case 3:
-		if len(p) >= 14 && p[0] == 0x3e && (p[2] == 1 || p[2] == 10 || p[2] == 0x29) && p[3] == 0 {
+		if len(p) >= 14 && p[0] == 0x3e && (p[2] == 1 || p[2] == 10 || p[2] == 0x29) {
+			d.leConnAttempts++
 			handle := binary.LittleEndian.Uint16(p[4:6])
+			if p[3] != 0 {
+				if d.reportOtherConnections {
+					return fmt.Sprintf("LE_CONNECTION_FAILED status=0x%02x", p[3])
+				}
+				return ""
+			}
 			if bytes.Equal(p[8:14], d.peer[:]) {
 				d.handle = handle
 				d.tracked = true
@@ -252,6 +329,9 @@ func (d *linkObserver) accept(b []byte) string {
 			}
 			if d.tracked && handle == d.handle {
 				d.tracked = false
+			}
+			if d.reportOtherConnections {
+				return fmt.Sprintf("CONNECTED_OTHER address_type=%d", p[7])
 			}
 		}
 		if len(p) == 6 && p[0] == 5 && p[1] == 4 && p[2] == 0 && d.tracked && binary.LittleEndian.Uint16(p[3:5]) == d.handle {

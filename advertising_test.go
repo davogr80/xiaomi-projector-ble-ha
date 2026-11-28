@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"testing"
 )
 
@@ -79,5 +81,28 @@ func TestAdvertisingDataRejectsOversize(t *testing.T) {
 func TestAdvertisingTimeoutHelperRejectsBadLength(t *testing.T) {
 	if got := advertisingTimeout([]byte{1}); got != 0xffff {
 		t.Fatalf("timeout=%d", got)
+	}
+}
+
+// The fingerprint is what lets a field log prove that the payload used today is
+// the one verified on 2026-11-27 without printing addresses or key material.
+func TestAdvFingerprintPinsTheVerifiedPayload(t *testing.T) {
+	ad, scanRsp := pairingAdvertisement(false)
+	const want = "7774d8e8cc1b6e107d0ab640202797811168c34097323295794ea800fa534a99"
+	if got := fmt.Sprintf("%x", sha256.Sum256(append(ad, scanRsp...))); got != want {
+		t.Fatalf("SHA-256=%s, quiero %s", got, want)
+	}
+	if got := advFingerprint(ad, scanRsp); got != want[:8] {
+		t.Fatalf("adv_sha=%q, quiero %q", got, want[:8])
+	}
+}
+
+func TestPairingAdvertisementWithoutClassOfDevice(t *testing.T) {
+	ad, scanRsp := pairingAdvertisement(true)
+	if got := fmt.Sprintf("%x", ad); got != "02010503ff000006084d4920524303031218020a00" {
+		t.Fatalf("anuncio sin CoD=%s", got)
+	}
+	if !bytes.Equal(scanRsp, verifiedScanRsp()) || advFingerprint(ad, scanRsp) == "7774d8e8" {
+		t.Fatal("la respuesta de escaneo debe conservarse y adv_sha debe cambiar")
 	}
 }

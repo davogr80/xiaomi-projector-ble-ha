@@ -26,4 +26,4 @@ func managementSocket() (int, error) { return -1, errNoHCI }
 
 func request(int, uint16, []byte) ([]byte, error) { return nil, errNoHCI }
 
-func observeLink(net.HardwareAddr) (func(), error) { return nil, errNoHCI }
+func observeLink(net.HardwareAddr, ...bool) (func(), error) { return nil, errNoHCI }

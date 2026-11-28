@@ -36,6 +36,66 @@ func TestParseAndroidPasskeyXMLRejectsMissingOrAmbiguousCode(t *testing.T) {
 	}
 }
 
+// Forma real del volcado del MiProjLAS2 (fixture ya usada por
+// test_xiaomi_pin.py): cabecera XML, atributos completos y el código con un
+// espacio separador. El parser debe aceptarla sin depender de sed.
+func TestParseAndroidPasskeyXMLRealDumpShape(t *testing.T) {
+	dump := `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">` +
+		`<node index="0" text="" resource-id="" class="android.widget.FrameLayout" content-desc="">` +
+		`<node index="0" text="Introduce el código" resource-id="x:id/title" class="a" />` +
+		`<node index="1" text="482 019" resource-id="x:id/code" class="b" />` +
+		`</node></hierarchy>`
+	got, err := parseAndroidPasskeyXML([]byte(dump))
+	if err != nil || got != 482019 {
+		t.Fatalf("passkey=%d err=%v, want 482019 from the real dump shape", got, err)
+	}
+}
+
+// El diálogo de emparejamiento gana sobre otro texto de seis dígitos en
+// pantalla (reloj, fecha, un aviso): el mismo criterio que el arnés probado en
+// campo, para no convertir un PIN legible en "ambiguo".
+func TestParseAndroidPasskeyXMLPrefersPairingDialogCandidate(t *testing.T) {
+	dump := `<hierarchy rotation="0">` +
+		`<node text="28/11/2026" resource-id="com.android.systemui:id/date" class="android.widget.TextView" />` +
+		`<node text="654321" resource-id="com.android.settings:id/pairing_pin" class="android.widget.TextView" />` +
+		`</hierarchy>`
+	got, err := parseAndroidPasskeyXML([]byte(dump))
+	if err != nil || got != 654321 {
+		t.Fatalf("passkey=%d err=%v, want the pairing dialog code 654321", got, err)
+	}
+	if _, err := parseAndroidPasskeyXML([]byte(`<hierarchy>` +
+		`<node text="111111" resource-id="com.android.settings:id/pairing_pin" />` +
+		`<node text="222222" resource-id="com.android.settings:id/pairing_pin" />` +
+		`</hierarchy>`)); err == nil {
+		t.Fatal("two distinct codes inside the dialog must stay ambiguous")
+	}
+}
+
+func TestADBDumpCommandUsesPrivateTempFileAndCleansUp(t *testing.T) {
+	cmd := adbDumpCommand
+	for _, want := range []string{
+		"umask 077",
+		"mktemp /data/local/tmp/hogpd-pin.XXXXXX",
+		`trap 'rm -f -- "$d"' EXIT`,
+		`trap 'exit 1' HUP INT TERM`,
+		`: > "$d" || exit 1`,
+		`cat "$d"`,
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("dump command is missing %q: %s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "/dev/stdout") {
+		t.Fatalf("dump must not target /dev/stdout on Android 6: %s", cmd)
+	}
+	if strings.Contains(cmd, "sed ") || strings.Contains(cmd, "sed\n") {
+		t.Fatalf("the projector's toybox sed is broken and must not be used: %s", cmd)
+	}
+	if !strings.HasSuffix(cmd, "exit 0") {
+		t.Fatalf("the dump must force exit 0 after cat: %s", cmd)
+	}
+}
+
 func TestValidateADBTargetRequiresPrivateIPv4AndValidPort(t *testing.T) {
 	for _, target := range []string{"10.23.4.5:5555", "127.0.0.1:5555"} {
 		if err := validateADBTarget(target); err != nil {
@@ -49,7 +109,7 @@ func TestValidateADBTargetRequiresPrivateIPv4AndValidPort(t *testing.T) {
 	}
 }
 
-func TestReadPasskeyADBConnectsAndReadsStdoutWithoutDeviceFile(t *testing.T) {
+func TestReadPasskeyADBConnectsAndDumpsThroughDeviceFile(t *testing.T) {
 	dir := t.TempDir()
 	callsPath := filepath.Join(dir, "calls")
 	adbPath := filepath.Join(dir, "adb")
@@ -73,11 +133,68 @@ printf '%s' '<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>\n
 		t.Fatal(err)
 	}
 	text := string(calls)
-	if !strings.Contains(text, "connect 10.23.4.5:5555") || !strings.Contains(text, "-s 10.23.4.5:5555 shell uiautomator dump /dev/stdout") {
-		t.Fatalf("ADB did not connect to the configured target and stream the UI hierarchy: %q", text)
+	if !strings.Contains(text, "connect 10.23.4.5:5555") {
+		t.Fatalf("ADB did not connect to the configured target: %q", text)
+	}
+	// `uiautomator dump /dev/stdout` does not work on the projector's Android
+	// 6.0.1: the dump must go to a device file that is cat'ed and removed.
+	if strings.Contains(text, "dump /dev/stdout") {
+		t.Fatalf("the Android 6 dump workaround regressed to /dev/stdout: %q", text)
+	}
+	for _, want := range []string{"uiautomator dump", "cat ", "rm -f "} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("dump command is missing %q: %q", want, text)
+		}
 	}
 	if strings.Contains(text, "012345") {
 		t.Fatal("passkey must never be placed in an ADB command argument")
+	}
+}
+
+// On the MiProjLAS2, uiautomator writes the XML and is then killed, so adb can
+// exit non-zero with a complete hierarchy on stdout. That must be a success,
+// not a discarded dump.
+func TestReadPasskeyADBAcceptsHierarchyWithNonZeroExit(t *testing.T) {
+	logs := captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="654321"/></hierarchy>`), err: fmt.Errorf("ADB command failed: exit status 137")},
+	)
+
+	got, err := readPasskeyADB("10.23.4.5:5555", 2*time.Second, nil)
+	if err != nil || got != 654321 {
+		t.Fatalf("passkey=%d err=%v, want 654321 despite the killed dump", got, err)
+	}
+	if !strings.Contains(logs.String(), "HOGPD_ADB_PASSKEY_FOUND") {
+		t.Fatalf("a complete hierarchy must count as found:\n%s", logs.String())
+	}
+	if strings.Contains(logs.String(), "HOGPD_ADB_DUMP_FAILED") {
+		t.Fatalf("a non-zero exit with a hierarchy must not be a failed dump:\n%s", logs.String())
+	}
+}
+
+// The Android 6 dump exits "Killed" (137) after writing the XML. runADB must
+// hand that stdout back, otherwise the workaround is dead outside the stub
+// runner: the caller is the only place allowed to parse and clear it.
+func TestRunADBKeepsStdoutWhenTheCommandExitsNonZero(t *testing.T) {
+	dir := t.TempDir()
+	adbPath := filepath.Join(dir, "adb")
+	script := "#!/bin/sh\nprintf '%s' '<hierarchy><node text=\"012345\"/></hierarchy>'\nexit 137\n"
+	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	output, err := runADB(context.Background(), time.Second, "-s", "10.23.4.5:5555", "shell", adbDumpCommand)
+	if err == nil {
+		t.Fatal("a non-zero exit must still return an error")
+	}
+	if !strings.Contains(string(output), "<hierarchy") {
+		t.Fatalf("runADB discarded the hierarchy written before the kill: %q", output)
+	}
+	passkey, err := parseAndroidPasskeyXML(output)
+	if err != nil || passkey != 12345 {
+		t.Fatalf("passkey=%d err=%v, want 12345 from the partial stdout", passkey, err)
 	}
 }
 

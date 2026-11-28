@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -89,6 +90,11 @@ func (a *commissionAgent) DisplayPasskey(p dbus.ObjectPath, _ uint32, _ uint16) 
 // service can deliver it when the operator has no network path to the FIFO
 // or the loopback API), or read from the configured ADB target. It is never
 // logged, echoed, stored or placed in argv.
+//
+// In ADB mode the FIFO route stays open for the whole wait: the field log of
+// 2026-11-28 shows the projector displaying the PIN while `adb connect` from
+// the add-on was offline, so a failed ADB transport must degrade to "operator
+// delivers the code the screen shows", never to a silently unusable window.
 func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error) {
 	if a.justWorks {
 		return 0, a.onlyPeer("RequestPasskey", p)
@@ -104,12 +110,12 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	fmt.Printf("HOGPD_PASSKEY_REQUIRED timeout_seconds=%d\n", int(wait/time.Second))
 	cancel := a.d.beginPasskeyWait()
 	var n uint32
+	var source string
 	var err error
-	switch {
-	case a.adbPasskey:
-		n, err = readPasskeyADB(a.d.adbTarget, wait, cancel)
-	default:
-		n, err = a.d.readPasskeyFIFOOrStdin(wait, cancel)
+	if a.adbPasskey {
+		n, source, err = a.d.readPasskeyADBOrLocal(wait, cancel)
+	} else {
+		n, source, err = a.d.readPasskeyFIFOOrStdinSource(wait, cancel)
 	}
 	a.d.endPasskeyWait(cancel)
 	if err != nil {
@@ -117,15 +123,24 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 		return 0, rejected()
 	}
 	a.d.notePasskey()
+	// Which route actually delivered the code is the evidence the operator
+	// needs; the value itself is never part of it.
+	fmt.Printf("HOGPD_PASSKEY_SOURCE source=%s\n", source)
 	fmt.Println("HOGPD_PASSKEY_SUBMITTED")
 	return n, nil
 }
 
-// readPasskeyFIFOOrStdin races the FIFO reader against a stdin reader and
-// returns whichever delivers a valid six-digit passkey first. Both goroutines
-// are cancelled as soon as one wins or the caller cancels, so a slow loser
-// never outlives this call.
-func (d *daemon) readPasskeyFIFOOrStdin(wait time.Duration, cancel <-chan struct{}) (uint32, error) {
+// passkeyReader is one concurrent delivery route for the passkey.
+type passkeyReader struct {
+	name string
+	read func(time.Duration, <-chan struct{}) (uint32, error)
+}
+
+// racePasskeyReaders runs every reader concurrently under one shared cancel
+// and returns the first valid six-digit code together with the name of the
+// route that produced it. Every reader is cancelled as soon as one wins, so a
+// slow loser never outlives the wait (and never steals a later window's line).
+func racePasskeyReaders(wait time.Duration, cancel <-chan struct{}, readers ...passkeyReader) (uint32, string, error) {
 	raceCancel := make(chan struct{})
 	stopRace := func() {
 		select {
@@ -144,30 +159,82 @@ func (d *daemon) readPasskeyFIFOOrStdin(wait time.Duration, cancel <-chan struct
 	}()
 
 	type result struct {
-		n   uint32
-		err error
+		n      uint32
+		source string
+		err    error
 	}
-	results := make(chan result, 2)
-	go func() {
-		n, err := readPasskeyFIFOCancel(d.passkeyPath(), wait, combinedCancel)
-		results <- result{n, err}
-	}()
-	go func() {
-		n, err := d.readPasskeyStdin(wait, combinedCancel)
-		results <- result{n, err}
-	}()
-
-	first := <-results
-	if first.err == nil {
-		stopRace()
-		return first.n, nil
+	results := make(chan result, len(readers))
+	for _, r := range readers {
+		r := r
+		go func() {
+			n, err := r.read(wait, combinedCancel)
+			results <- result{n, r.name, err}
+		}()
 	}
-	second := <-results
+	var firstErr error
+	for i := 0; i < len(readers); i++ {
+		res := <-results
+		if res.err == nil {
+			stopRace()
+			// Let the losers observe the cancellation before returning, so no
+			// reader is still touching shared state when the caller moves on
+			// (and a late line cannot be consumed in a later window). Bounded:
+			// a killed adb or the 100 ms FIFO poll return well inside this.
+			pending := len(readers) - i - 1
+			drained := make(chan struct{})
+			go func() {
+				for n := 0; n < pending; n++ {
+					<-results
+				}
+				close(drained)
+			}()
+			select {
+			case <-drained:
+			case <-time.After(250 * time.Millisecond):
+			}
+			return res.n, res.source, nil
+		}
+		if firstErr == nil {
+			firstErr = res.err
+		}
+	}
 	stopRace()
-	if second.err == nil {
-		return second.n, nil
-	}
-	return 0, first.err
+	return 0, "", firstErr
+}
+
+// readPasskeyFIFOOrStdin races the FIFO reader against a stdin reader and
+// returns whichever delivers a valid six-digit passkey first. Both goroutines
+// are cancelled as soon as one wins or the caller cancels, so a slow loser
+// never outlives this call.
+func (d *daemon) readPasskeyFIFOOrStdin(wait time.Duration, cancel <-chan struct{}) (uint32, error) {
+	n, _, err := d.readPasskeyFIFOOrStdinSource(wait, cancel)
+	return n, err
+}
+
+func (d *daemon) readPasskeyFIFOOrStdinSource(wait time.Duration, cancel <-chan struct{}) (uint32, string, error) {
+	return racePasskeyReaders(wait, cancel,
+		passkeyReader{"fifo", func(w time.Duration, c <-chan struct{}) (uint32, error) {
+			return readPasskeyFIFOCancel(d.passkeyPath(), w, c)
+		}},
+		passkeyReader{"stdin", d.readPasskeyStdin},
+	)
+}
+
+// readPasskeyADBOrLocal is the ADB-mode race: the automatic screen reader
+// first, plus the same 0600 FIFO /commission/pin already uses when the window
+// has one. ADB is a convenience, not the authorization boundary (the peer MAC
+// is), so a failed `adb connect` must not consume the whole window while the
+// projector is showing a PIN. No new route is added here: stdin stays a
+// passkey-mode route only.
+func (d *daemon) readPasskeyADBOrLocal(wait time.Duration, cancel <-chan struct{}) (uint32, string, error) {
+	return racePasskeyReaders(wait, cancel,
+		passkeyReader{"adb", func(w time.Duration, c <-chan struct{}) (uint32, error) {
+			return readPasskeyADB(d.adbTarget, w, c)
+		}},
+		passkeyReader{"fifo", func(w time.Duration, c <-chan struct{}) (uint32, error) {
+			return readPasskeyFIFOCancel(d.passkeyPath(), w, c)
+		}},
+	)
 }
 
 // readPasskeyStdin waits for one six-digit passkey delivered via the
@@ -180,18 +247,36 @@ func (d *daemon) readPasskeyFIFOOrStdin(wait time.Duration, cancel <-chan struct
 // reader; it is just rejected.
 func (d *daemon) readPasskeyStdin(timeout time.Duration, cancel <-chan struct{}) (uint32, error) {
 	lines := d.ensureStdinReader()
+	n, err := readPasskeyLines(lines, timeout, cancel)
+	if errors.Is(err, errStdinClosed) && d.noteStdinClosed() {
+		// A closed stdin is the exact evidence that the Supervisor's
+		// app_stdin route cannot reach this process (an s6 service does not
+		// inherit the container's stdin). Logged once, never with content.
+		fmt.Println("HOGPD_STDIN_UNAVAILABLE reason=eof")
+	}
+	return n, err
+}
+
+var errStdinClosed = errors.New("stdin closed")
+
+// readPasskeyLines waits for one six-digit passkey line delivered by a shared,
+// single-consumer reader (a daemon goroutine or the alternative launcher's
+// feed). Keeping the wait here means both callers share the same timeout,
+// cancellation and parsing contract; a malformed line is rejected, never
+// dropped into a later window.
+func readPasskeyLines(lines <-chan string, timeout time.Duration, cancel <-chan struct{}) (uint32, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case line, ok := <-lines:
 		if !ok {
-			return 0, fmt.Errorf("stdin closed")
+			return 0, errStdinClosed
 		}
 		return parseStdinPasskey(line)
 	case <-cancel:
-		return 0, fmt.Errorf("passkey wait cancelled")
+		return 0, errors.New("passkey wait cancelled")
 	case <-timer.C:
-		return 0, fmt.Errorf("passkey timeout")
+		return 0, errors.New("passkey timeout")
 	}
 }
 
@@ -209,6 +294,18 @@ func (d *daemon) ensureStdinReader() <-chan string {
 		go stdinReaderLoop(os.Stdin, d.stdinLines)
 	}
 	return d.stdinLines
+}
+
+// noteStdinClosed reports true only the first time a closed stdin is seen, so
+// the diagnostic does not repeat on every commissioning attempt.
+func (d *daemon) noteStdinClosed() bool {
+	d.stdinMu.Lock()
+	defer d.stdinMu.Unlock()
+	if d.stdinClosed {
+		return false
+	}
+	d.stdinClosed = true
+	return true
 }
 
 // stdinReaderLoop scans r line by line for the lifetime of the process,
@@ -279,7 +376,15 @@ func (d *daemon) passkeyWait() time.Duration {
 	}
 	until := d.commissionUntil
 	d.mu.Unlock()
-	left := time.Until(until)
+	return passkeyWaitRemaining(until, time.Now())
+}
+
+// passkeyWaitRemaining is the shared wait policy of a passkey window: never
+// past the window deadline and never longer than one minute. BlueZ blocks the
+// pairing on RequestPasskey, so both the daemon and the alternative launcher
+// derive their budget from this one function.
+func passkeyWaitRemaining(until, now time.Time) time.Duration {
+	left := until.Sub(now)
 	if left <= 0 {
 		return 0
 	}
@@ -409,6 +514,40 @@ func validatePairingSettings(method, adbTarget string) error {
 	return nil
 }
 
+// ensurePasskeyFIFO creates the 0600 FIFO of a manual window. ADB mode treats
+// it as best-effort: the automatic screen read is the primary route there, and
+// a FIFO that cannot be created must not abort a window the projector is
+// already showing a PIN for (the API route is simply unavailable, and the ADB
+// reader keeps polling). Any other method keeps the strict contract: no path
+// or an existing path is an error.
+func ensurePasskeyFIFO(method, fifo string) (string, error) {
+	if method == pairingJustWorks {
+		return "", nil
+	}
+	if method == pairingADB && fifo == "" {
+		return "", nil
+	}
+	if fifo == "" {
+		return "", fmt.Errorf("passkey fifo path empty")
+	}
+	if _, err := os.Lstat(fifo); err == nil {
+		if method == pairingADB {
+			// A stale path from a previous run is left untouched; the adb and
+			// stdin readers do not depend on it.
+			return "", nil
+		}
+		return "", fmt.Errorf("passkey fifo already exists: %s", fifo)
+	}
+	if err := unix.Mkfifo(fifo, 0o600); err != nil {
+		if method == pairingADB {
+			fmt.Printf("HOGPD_PASSKEY_FIFO_UNAVAILABLE detail=%q\n", adbSanitize(err.Error()))
+			return "", nil
+		}
+		return "", fmt.Errorf("mkfifo: %w", err)
+	}
+	return fifo, nil
+}
+
 // startCommission registers the selected agent and makes the adapter pairable
 // for the window. Passkey Entry creates a FIFO only in manual mode; finishCommission
 // or abortCommission reverses these steps.
@@ -420,19 +559,9 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	if !until.After(time.Now()) {
 		return fmt.Errorf("commissioning window already expired")
 	}
-	switch method {
-	case pairingJustWorks, pairingADB:
-		fifo = ""
-	default:
-		if fifo == "" {
-			return fmt.Errorf("passkey fifo path empty")
-		}
-		if _, err := os.Lstat(fifo); err == nil {
-			return fmt.Errorf("passkey fifo already exists: %s", fifo)
-		}
-		if err := unix.Mkfifo(fifo, 0o600); err != nil {
-			return fmt.Errorf("mkfifo: %w", err)
-		}
+	var err error
+	if fifo, err = ensurePasskeyFIFO(method, fifo); err != nil {
+		return err
 	}
 	atStart := d.currentBonded()
 	d.mu.Lock()

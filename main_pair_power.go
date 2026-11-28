@@ -9,18 +9,49 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
 )
 
 type props map[string]dbus.Variant
+
+// modeDuration keeps the validated advertising window in one portable place so
+// it can be unit-tested without Bluetooth hardware. The pair window must match
+// the offline RUN timeout (165s).
+func modeDuration(mode string) time.Duration {
+	switch mode {
+	case "pair", "pair-power", "pair-keys":
+		return 150 * time.Second
+	case "keys":
+		return 180 * time.Second
+	default:
+		return 110 * time.Second
+	}
+}
+
+func pairSignalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
+func waitPairWindow(ctx context.Context, duration time.Duration) {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
 type objects map[dbus.ObjectPath]map[string]props
 
 func (o objects) GetManagedObjects() (objects, *dbus.Error)        { return o, nil }
@@ -35,10 +66,26 @@ func (v val) StartNotify() *dbus.Error                                { return n
 func (v val) StopNotify() *dbus.Error                                 { return nil }
 
 type pairAgent struct {
-	peer   dbus.ObjectPath
-	once   sync.Once
-	mu     sync.Mutex
+	peer dbus.ObjectPath
+	mu   sync.Mutex
+
 	cancel chan struct{}
+	feed   *passkeyFeed
+	wait   func() time.Duration
+
+	passkeySeen bool
+}
+
+// newPairAgent is the alternative launcher's Agent1. It shares the daemon's
+// passkey budget (never past the window, at most one minute) and its
+// single-consumer stdin feed, so a repeated RequestPasskey inside the same
+// window can still be answered.
+func newPairAgent(peer dbus.ObjectPath, until time.Time) *pairAgent {
+	return &pairAgent{
+		peer: peer,
+		feed: newPasskeyFeed(os.Stdin),
+		wait: func() time.Duration { return passkeyWaitRemaining(until, time.Now()) },
+	}
 }
 
 func (*pairAgent) Release() *dbus.Error { return nil }
@@ -53,6 +100,8 @@ func (a *pairAgent) Cancel() *dbus.Error {
 	return nil
 }
 func (a *pairAgent) observe(kind string, d dbus.ObjectPath) *dbus.Error {
+	fmt.Println("AGENT_OBSERVE peer_match=" + fmt.Sprint(d == a.peer))
+
 	if d == a.peer {
 		fmt.Printf("AGENT Xiaomi method=%s (sin autorizar)\n", kind)
 	}
@@ -64,18 +113,41 @@ func (a *pairAgent) RequestPinCode(d dbus.ObjectPath) (string, *dbus.Error) {
 func (a *pairAgent) DisplayPinCode(d dbus.ObjectPath, _ string) *dbus.Error {
 	return a.observe("DisplayPinCode", d)
 }
+
+// submitted reports whether a six-digit code was accepted by this window. The
+// bond cycle uses it exactly like the daemon does: a bond that appears without
+// our passkey having been submitted is not treated as this window's success.
+func (a *pairAgent) submitted() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.passkeySeen
+}
+
+// RequestPasskey mirrors commissionAgent.RequestPasskey for the launcher: only
+// the configured peer, only while the window is open, reading the code from the
+// shared stdin feed. Every attempt inside the window is allowed, because the
+// projector may send a second Pairing Request after a timeout.
 func (a *pairAgent) RequestPasskey(d dbus.ObjectPath) (uint32, *dbus.Error) {
 	reject := dbus.NewError("org.bluez.Error.Rejected", nil)
 	if d != a.peer {
+		fmt.Println("AGENT_REQUEST_PASSKEY peer_match=false")
 		return 0, reject
 	}
-	allowed := false
-	a.once.Do(func() { allowed = true })
-	if !allowed {
+	fmt.Println("AGENT_REQUEST_PASSKEY peer_match=true")
+	wait := time.Duration(0)
+	if a.wait != nil {
+		wait = a.wait()
+	}
+	if wait <= 0 {
+		fmt.Println("AGENT_REQUEST_PASSKEY window_expired=true")
+		fmt.Println("LOCAL_PASSKEY_NOT_SUBMITTED")
 		return 0, reject
 	}
 	cancel := make(chan struct{})
 	a.mu.Lock()
+	if a.cancel != nil {
+		close(a.cancel)
+	}
 	a.cancel = cancel
 	a.mu.Unlock()
 	defer func() {
@@ -85,38 +157,21 @@ func (a *pairAgent) RequestPasskey(d dbus.ObjectPath) (uint32, *dbus.Error) {
 		}
 		a.mu.Unlock()
 	}()
-	fmt.Println("LOCAL_PASSKEY_REQUIRED")
-	answer := make(chan uint32, 1)
-	go func() {
-		in := bufio.NewScanner(os.Stdin)
-		if in.Scan() {
-			s := in.Text()
-			if len(s) == 6 {
-				n, e := parsePasskey(s)
-				if e == nil {
-					answer <- uint32(n)
-					return
-				}
-			}
-		}
-		close(answer)
-	}()
-	select {
-	case n, ok := <-answer:
-		if ok {
-			select {
-			case <-cancel:
-				return 0, reject
-			default:
-			}
-			fmt.Println("LOCAL_PASSKEY_SUBMITTED")
-			return n, nil
-		}
-	case <-cancel:
-	case <-time.After(29 * time.Second):
+	feed := a.feed
+	if feed == nil {
+		feed = newPasskeyFeed(os.Stdin)
 	}
-	fmt.Println("LOCAL_PASSKEY_NOT_SUBMITTED")
-	return 0, reject
+	fmt.Println("LOCAL_PASSKEY_REQUIRED")
+	n, err := feed.read(wait, cancel)
+	if err != nil {
+		fmt.Println("LOCAL_PASSKEY_NOT_SUBMITTED")
+		return 0, reject
+	}
+	a.mu.Lock()
+	a.passkeySeen = true
+	a.mu.Unlock()
+	fmt.Println("LOCAL_PASSKEY_SUBMITTED")
+	return n, nil
 }
 func (a *pairAgent) DisplayPasskey(d dbus.ObjectPath, _ uint32, _ uint16) *dbus.Error {
 	return a.observe("DisplayPasskey", d)

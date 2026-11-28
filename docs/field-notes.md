@@ -359,3 +359,148 @@ reason=not_subscribed` → (≈18 s) `SMP direction=RX opcode=0x05 PAIRING_FAILE
   Pairing Request trae `mitm=0`/`bonding=0`, o su UI no abre el diálogo de PIN,
   el fallo está en el lado del proyector (no bondable / asistente sin primer
   plano) y hay que corregir cómo se dispara el alta, no nuestra capability.
+
+## Alta automática en el add-on: lectura y entrega del PIN — 28/11/2026 (offline)
+
+Objetivo: ejecutar el mismo camino que ya llega a mostrar el PIN (el daemon del
+add-on con `--commission`, donde el proyector abre el diálogo), y completar solo
+lo que falta: leer el PIN y entregarlo al agente. Sin despliegue, sin tocar el
+proyector, sin `git commit`.
+
+**Qué empaqueta hoy la imagen.** `addon-hogpd/Dockerfile` fija
+`REPO_REF=c7f8111e…` y `BUILD_VERSION=0.2.7`; ese árbol **sí** contiene
+`daemon_adb.go` (modo `pairing_method=adb`), el lector de stdin de `c7f8111` y
+`config.yaml` con `stdin: true` (solo `addon-hogpd/config.yaml` y el
+`REPO_REF` cambiaron desde `c7f8111` hasta HEAD). No faltaba la implementación:
+faltaba que sirviera en este firmware.
+
+**Tres defectos concretos, no de configuración:**
+
+1. `readPasskeyADB` volcaba con `uiautomator dump /dev/stdout`. En el MiProjLAS2
+   (`Android 6.0.1`) ese volcado no devuelve nada útil: `uiautomator` escribe en
+   un fichero y luego el proceso muere (`Killed`, salida ≠ 0). Es el mismo
+   defecto que obligó a reescribir `xiaomi_pin.py` a fichero + `awk` y el que
+   explica el intento del 28-11 con `pairing_method=adb`: el log muestra
+   `HOGPD_PASSKEY_REQUIRED` y ningún PIN leído.
+2. En modo `adb`, `startCommission` ponía `fifo=""` y `RequestPasskey` usaba
+   **solo** ADB. Con `adb connect` offline en campo, ni el FIFO ni stdin podían
+   entregar el PIN que la pantalla ya mostraba, y `POST /commission/pin`
+   respondía `409 no_passkey_pending` por diseño.
+3. La entrega por `addon_stdin` no estaba probada de extremo a extremo: medido
+   el 28-11, el Supervisor contestó 200/`[]` y el daemon siguió en
+   `HOGPD_PASSKEY_NOT_SUBMITTED`. Un 200 no es evidencia de entrega. Además un
+   servicio de `s6` no hereda el stdin del contenedor, así que `os.Stdin` puede
+   ser `/dev/null` y el lector cerrarse al instante.
+
+**Cambios locales (árbol sucio, sin commit):**
+
+- `daemon_adb.go`: el volcado pasa a
+  `mktemp` + `umask 077` + `trap 'rm -f' EXIT` + `trap 'exit 1' HUP INT TERM`,
+  `uiautomator dump <tmp> ; cat <tmp>` con `exit 0` forzado; el fichero es
+  0600, se vacía antes del volcado y se borra también si `adb` agota su tiempo
+  (el shell del dispositivo recibe `SIGHUP`). Si llegó XML, el estado de salida
+  deja de importar (el búfer se analiza y se borra igual). `runADB` devuelve
+  ahora el stdout parcial junto al error: antes lo descartaba y el volcado de
+  Android 6 era inservible fuera del stub.
+- El parser prefiere el nodo del diálogo (`resource-id` con
+  `pairing_key|pairing_code|pairing_pin|passkey|pin_code`) y, si no lo hay,
+  exige un único código de seis dígitos en pantalla; es el mismo criterio del
+  arnés probado en campo, y acepta la forma real con espacio (`"482 019"`).
+- `daemon_commission.go`: en modo `adb` compiten ADB y el FIFO 0600, y se
+  registra qué vía ganó (`HOGPD_PASSKEY_SOURCE source=adb|fifo`). Los
+  perdedores se cancelan y se drenan antes de responder. El FIFO es
+  best-effort: si no se puede crear, la ventana sigue viva y ADB sigue
+  sondeando (`HOGPD_PASSKEY_FIFO_UNAVAILABLE`). El stdin **no** se añade al
+  modo `adb`; sigue siendo la vía del modo `passkey`, donde ya existía.
+- `addon-hogpd/run.sh`: sin cambios. Se descartó reabrir `/proc/1/fd/0`: no
+  está medido bajo `s6-overlay`/HAOS y ampliaba stdin sin ser necesario para la
+  lectura automática. El daemon sigue con el stdin que herede (en s6,
+  `/dev/null`), y un EOF se diagnostica una vez
+  (`HOGPD_STDIN_UNAVAILABLE reason=eof`).
+
+**Verificación ejecutada (real, sin hardware):**
+
+| Comprobación | Resultado |
+|---|---|
+| `go test -race -count=1 ./...` | `ok` (incluye los tests nuevos) |
+| Tests nuevos repetidos (`-count=3`/`-count=5`) | `PASS` |
+| `GOOS=linux GOARCH=arm64 go vet ./...` | limpio |
+| `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build` | ELF64 aarch64 |
+| `gofmt -l .`, `git diff --check`, `bash -n addon-hogpd/run.sh` | sin salida |
+| `python3 -m unittest discover -p 'test_*.py'` | 89 tests, `OK` |
+
+Tests añadidos: volcado por fichero y no por `/dev/stdout`, con `mktemp`,
+`umask 077` y `trap` de limpieza; `runADB` conserva el stdout parcial de una
+salida ≠ 0 y el parser obtiene el PIN de ahí; jerarquía con la forma real del
+volcado (`"482 019"`); el nodo del diálogo gana sobre otro código en pantalla y
+dos códigos del diálogo siguen siendo ambiguos; en modo `adb` con ADB caído el
+PIN entregado por FIFO completa `RequestPasskey` y una línea de stdin no se
+consume; `SubmitPasskey` (la ruta que responde 200) solo se da por buena si el
+valor sale de `RequestPasskey`; política del FIFO por método; stdin cerrado se
+diagnostica una vez.
+
+**Método nativo frente a puente HA.** La ruta prioritaria es la nativa (ADB
+desde el add-on): es la única que lee el PIN sin intervención. En campo su
+`adb connect` quedó offline, así que la ventana mantiene además el FIFO 0600
+que ya usaba el modo `passkey` (`POST /commission/pin`), sin añadir stdin al
+modo `adb`. La sesión ADB que sí funciona en HA es la de la integración
+`androidtv`; un puente "HA lee la pantalla y entrega el PIN" necesitaría el
+stdin del contenedor, y esa reapertura de `/proc/1/fd/0` se descartó por no
+estar medida en HAOS.
+
+**Límites.** No se construyó la imagen Docker, no se desplegó, no se reinició el
+add-on, no se abrió ninguna ventana de alta y no se tocó el proyector ni el
+mando. Tampoco se ejecutó `adb connect`, `uiautomator` ni ninguna lectura real
+del PIN. Para desplegar hay que subir `REPO_REF` al commit que incluya estos
+cambios; el `REPO_REF` actual (`c7f8111`) no los tiene, pero existe y coincide
+con `BUILD_VERSION=0.2.7`, así que el build actual sigue siendo válido.
+
+## Lanzador alternativo: misma ruta de alta con PIN, sin add-on — 28/11/2026 (offline)
+
+El lanzador `xiaomi_pair_local.py` (`--mode pair`) es independiente del add-on:
+mantiene su GATT, su anuncio MGMT, su sesión SSH temporal y su lectura del PIN
+por ADB/uiautomator. Se le aplicó el núcleo de alta del daemon sin copiar solo
+el extractor de PIN y sin tocar `addon-hogpd/`:
+
+- **Capacidad del agente.** `pair`, `pair-power` y `pair-keys` registran ahora
+  `KeyboardOnly`, el mismo valor que `pairingCapability` da a la ventana
+  `--commission`. Antes registraban `KeyboardDisplay`, con el que BlueZ puede
+  elegir confirmación/visualización en vez de `RequestPasskey`. `arrow` y
+  `observe` conservan la capacidad heredada.
+- **Espera del PIN.** Se eliminó el tope fijo de 29 s y el `sync.Once` que
+  atendía un solo intento. La espera usa `passkeyWaitRemaining`: nunca pasa del
+  fin de la ventana ni de 60 s, igual que `daemon.passkeyWait`. Un segundo
+  `RequestPasskey` dentro de la misma ventana se responde (el proyector puede
+  reintentar tras un fallo SMP).
+- **Lector único.** `passkeyFeed` arranca un solo `stdinReaderLoop` y cada
+  intento consume de esa cola; ya no se crea un `bufio.Scanner(os.Stdin)` por
+  llamada que podía robar la línea siguiente y quedar bloqueado.
+- **Ciclo de vínculo.** `pairWindowWithBond` reutiliza `commissionOutcome` con
+  `bondedAtStart`: solo informa `PAIR_COMMISSION_BOND observed_bond=true` si
+  esta ventana envió el PIN y el vínculo no existía antes. No cierra la ventana
+  antes de tiempo: el GATT sigue registrado para PnP y la suscripción HOGP,
+  como en el ciclo validado el 27/11.
+- **Entrega Python.** `deliver_passkey` lee el PIN con `screen_pin` (el comando
+  ADB existente, ahora con 45 s de sondeo dentro de los 60 s del agente), lo
+  escribe en la entrada estándar del proceso remoto y **no** imprime el valor.
+  Ya no cierra stdin tras el primer intento: el reintento de Android puede
+  entregarse. El asistente sigue abriéndose solo tras `Anuncio y scan response
+  aceptados`.
+
+**Diferencias que se conservan deliberadamente:** `Pairable` lo activa el RUN
+remoto con `bluetoothctl` antes de lanzar el binario (el daemon lo activa por
+D-Bus en `startCommission`); el cierre de ventana y la retirada de `Pairable`
+siguen en el `trap` del RUN y en `cleanup_trial`, con la limpieza SSH intacta.
+No se añadió API, FIFO ni listener; no se borran vínculos desde Go; no se
+reinicia Bluetooth; no se envían teclas.
+
+**Pruebas offline ejecutadas:** `go test -race ./...` (incluye capacidad,
+presupuesto de espera, segundo `RequestPasskey`, decisión de vínculo y orden
+GATT→agente→anuncio); `GOOS=linux GOARCH=arm64 go vet ./...`; build ARM64;
+`python3 -m unittest discover -p 'test_*.py'` (94 tests), con el recorrido
+completo simulado en `test_xiaomi_pair_commission.py`: anuncio → asistente →
+`LOCAL_PASSKEY_REQUIRED` → lectura ADB → entrega por stdin → vínculo Android
+`BONDED`. **Límites:** sin dispositivo, sin SSH ni ADB reales, sin ensayo
+físico; no se ha demostrado que este firmware elija Passkey Entry con
+`KeyboardOnly` en esta ventana concreta ni que el PIN aparezca siempre dentro
+de los 45 s.

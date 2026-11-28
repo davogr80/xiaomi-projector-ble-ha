@@ -51,6 +51,9 @@ func TestAddonConfigIsProvisionalAndMatchesDaemon(t *testing.T) {
 	requireMatch(t, cfg, `(?m)^  pairing_method: passkey$`, "método de alta predeterminado")
 	requireMatch(t, cfg, `(?m)^  pairing_method: list\(passkey\|justworks\|adb\)$`, "métodos de alta admitidos")
 	requireMatch(t, cfg, `(?m)^  adb_target: str$`, "destino ADB configurable")
+	// Sin `stdin: true` el Supervisor rechaza addon_stdin ("does not support
+	// writing to stdin") y el PIN no tiene vía de entrega sin red.
+	requireMatch(t, cfg, `(?m)^stdin: true$`, "stdin habilitado para app_stdin")
 	if regexp.MustCompile(`(?m)^description: ".*(validado|probado en campo)`).MatchString(cfg) {
 		t.Fatal("la descripción no debe afirmar validación en campo")
 	}
@@ -101,6 +104,10 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	requireMatch(t, run, `export HOME=/data`, "clave ADB persistente bajo HOME del add-on")
 	requireMatch(t, run, `--adb-target="\$\{ADB_TARGET\}"`, "destino ADB enviado al daemon")
 	requireMatch(t, run, `if bashio::config\.has_value 'token'; then`, "token opcional")
+	// s6 da /dev/null al servicio. Reabrir /proc/1/fd/0 para recuperar el
+	// stdin del contenedor no está probado dentro de HAOS y añade una vía de
+	// entrega más; el PIN automático (ADB) y la FIFO/API no dependen de él,
+	// así que el daemon se queda con el stdin que herede, como antes.
 	requireMatch(t, run, `(?m)^exec /usr/bin/hogpd "\$@"$`, "daemon supervisado en primer plano")
 
 	finish := readRepoFile(t, "addon-hogpd/finish.sh")

@@ -71,6 +71,7 @@ type daemon struct {
 	// reader loop from picking up the next one.
 	stdinLines   chan string
 	stdinStarted bool
+	stdinClosed  bool
 	stdinMu      sync.Mutex
 
 	lastKey      string

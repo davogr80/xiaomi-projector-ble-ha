@@ -8,8 +8,8 @@ package main
 // darwin/macOS. See hci_stub.go for the non-Linux signatures.
 
 import (
+	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"net"
@@ -36,10 +36,25 @@ func main() {
 	pairingMethod := flag.String("pairing-method", pairingPasskey, "método de alta con --commission: passkey, justworks o adb")
 	passkeyFIFO := flag.String("passkey-fifo", "/run/hogpd-passkey.fifo", "FIFO 0600 para introducir el passkey sin argv ni logs")
 	adbTarget := flag.String("adb-target", "", "destino ADB IPv4 privado host:puerto para pairing-method=adb")
+	advNoCoD := flag.Bool("adv-no-cod", false, "omitir Class of Device del anuncio de emparejamiento")
 	flag.Parse()
+	pairContext := context.Background()
+	if *mode == "pair" && !*checkHost && !*checkConfig && !*checkBlueZ {
+		ctx, stop := pairSignalContext()
+		defer stop()
+		defer func() {
+			if ctx.Err() != nil {
+				os.Exit(1)
+			}
+		}()
+		pairContext = ctx
+	}
 	// Deja que el adaptador termine transiciones previas (p. ej. parada de
 	// publicidad de un ensayo anterior) antes de tocar el controlador.
-	time.Sleep(2 * time.Second)
+	waitPairWindow(pairContext, 2*time.Second)
+	if pairContext.Err() != nil {
+		return
+	}
 	valid := map[string]bool{"pair": true, "arrow": true, "observe": true, "pair-power": true, "keys": true, "pair-keys": true, "daemon": true, "inspect": true}
 	if flag.NArg() != 0 || !valid[*mode] {
 		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe, pair-power, keys, pair-keys, daemon o inspect")
@@ -117,9 +132,9 @@ func main() {
 		})
 		return
 	}
-	if *mode == "observe" || *mode == "pair-power" || *mode == "keys" || *mode == "pair-keys" {
+	if modeObservesHCI(*mode) {
 		mac, _ := net.ParseMAC(address)
-		stop, err := observeLink(mac)
+		stop, err := observeLink(mac, *mode == "pair")
 		if err != nil {
 			panic(err)
 		}
@@ -129,6 +144,12 @@ func main() {
 	root := dbus.ObjectPath("/hogp")
 	svc := root + "/hid"
 	ch := svc + "/report"
+	// The window starts before GATT/agent registration so every wait below
+	// shares one deadline. The daemon's commissioning core uses the same
+	// budget for RequestPasskey and the bond cycle.
+	duration := modeDuration(*mode)
+	pairStarted := time.Now()
+	pairUntil := pairStarted.Add(duration)
 	add := func(path dbus.ObjectPath, kind string, m map[string]interface{}) props {
 		p := props{}
 		for k, v := range m {
@@ -170,33 +191,30 @@ func main() {
 		panic(e)
 	}
 	defer b.Call("org.bluez.GattManager1.UnregisterApplication", 0, root)
+	var pairing *pairAgent
 	if *mode != "keys" {
 		ap := dbus.ObjectPath("/pairing_trial_agent")
-		if e = c.Export(&pairAgent{peer: peer}, ap, "org.bluez.Agent1"); e != nil {
+		pairing = newPairAgent(peer, pairUntil)
+		if e = c.Export(pairing, ap, "org.bluez.Agent1"); e != nil {
 			panic(e)
 		}
 		am := c.Object("org.bluez", "/org/bluez")
-		if e = am.Call("org.bluez.AgentManager1.RegisterAgent", 0, ap, "KeyboardDisplay").Err; e != nil {
+		// Every launcher window that asks for a PIN registers the same
+		// capability as the daemon's --commission (KeyboardOnly), so BlueZ
+		// asks for the code instead of choosing a display/confirmation path.
+		// Observation-only modes keep their legacy capability.
+		capability := "KeyboardDisplay"
+		if modePairsWithPin(*mode) {
+			capability = pairAgentCapability()
+		}
+		if e = am.Call("org.bluez.AgentManager1.RegisterAgent", 0, ap, capability).Err; e != nil {
 			panic(e)
 		}
 		defer am.Call("org.bluez.AgentManager1.UnregisterAgent", 0, ap)
 		if e = am.Call("org.bluez.AgentManager1.RequestDefaultAgent", 0, ap).Err; e != nil {
 			panic(e)
 		}
-		fmt.Println("AGENT_READY KeyboardDisplay")
-	}
-	duration := 110 * time.Second
-	if *mode == "pair" {
-		duration = 80 * time.Second
-	}
-	if *mode == "pair-power" {
-		duration = 150 * time.Second
-	}
-	if *mode == "keys" {
-		duration = 180 * time.Second
-	}
-	if *mode == "pair-keys" {
-		duration = 150 * time.Second
+		fmt.Println("AGENT_READY " + capability)
 	}
 	runMode := func() {
 		switch *mode {
@@ -206,6 +224,24 @@ func main() {
 			runKeysWindow(c, ch, report, liveLink, duration, 160*time.Second)
 		case "pair-keys":
 			runKeysWindow(c, ch, report, liveLink, duration, 45*time.Second)
+		case "pair":
+			// Same cycle decision as the daemon: a bond counts only when this
+			// window submitted a passkey and the peer was not bonded before.
+			// The window still runs to its deadline so the GATT application
+			// stays up for PnP and the HOGP subscription.
+			seen := func() bool { return pairing != nil && pairing.submitted() }
+			pairWindowWithBond(pairContext, pairUntil, func() (bool, error) {
+				bonded, _, _, err := readPeerFacts(c, peer)
+				return bonded, err
+			}, seen)
+			// Cierre explícito: un recuento final o `unknown`, nunca silencio
+			// que el lanzador pudiera interpretar como cero.
+			if liveLink == nil {
+				fmt.Println(pairFinalLine(time.Since(pairStarted), 0, false))
+			} else {
+				attempts, known := liveLink.connectionAttemptsState()
+				fmt.Println(pairFinalLine(time.Since(pairStarted), attempts, known))
+			}
 		case "arrow":
 			runArrowWindow(c, ch, peer, report, duration)
 		default:
@@ -217,7 +253,16 @@ func main() {
 		runMode()
 		return
 	}
-	if e = advertise(duration, runMode); e != nil {
+	if *mode == "pair" && liveLink != nil {
+		go func() {
+			for i := 0; i < 6; i++ {
+				time.Sleep(15 * time.Second)
+				attempts, known := liveLink.connectionAttemptsState()
+				fmt.Println(pairHeartbeatLineState(time.Since(pairStarted), attempts, known))
+			}
+		}()
+	}
+	if e = advertise(pairContext, duration, *advNoCoD, runMode); e != nil && pairContext.Err() == nil {
 		panic(e)
 	}
 }
@@ -303,7 +348,10 @@ func managementSocket() (int, error) {
 	return fd, nil
 }
 
-func advertise(duration time.Duration, run func()) error {
+func advertise(ctx context.Context, duration time.Duration, noCoD bool, run func()) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fd, e := managementSocket()
 	if e != nil {
 		return e
@@ -312,14 +360,16 @@ func advertise(duration time.Duration, run func()) error {
 	request(fd, 0x003f, []byte{instance}) // retira un anuncio propio sobrante (instancia 1); error si no existe, se ignora
 	f, e := request(fd, 0x003d, nil)
 	for attempts := 0; e != nil || len(f) < 8 || f[7] != 0; attempts++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if attempts >= 6 {
 			return fmt.Errorf("controller busy")
 		}
-		time.Sleep(1 * time.Second)
+		waitPairWindow(ctx, time.Second)
 		f, e = request(fd, 0x003d, nil)
 	}
-	a, _ := hex.DecodeString("02010503ff000006084d4920524303031218040d040500020a00")
-	r, _ := hex.DecodeString("1c09e5b08fe7b1b3e8939de78999e8afade99fb3e981a5e68ea7e599a8")
+	a, r := pairingAdvertisement(noCoD)
 	b := make([]byte, 18)
 	b[0] = 1
 	le.PutUint32(b[1:], 1|1<<14)
@@ -327,13 +377,24 @@ func advertise(duration time.Duration, run func()) error {
 	le.PutUint32(b[9:], 64)
 	le.PutUint32(b[13:], 64)
 	b[17] = 127
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer request(fd, 0x003f, []byte{instance})
 	if _, e = request(fd, 0x0054, b); e != nil {
 		return e
 	}
-	defer request(fd, 0x003f, []byte{1})
-	if _, e = request(fd, 0x0055, append(append([]byte{1, byte(len(a)), byte(len(r))}, a...), r...)); e != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, e = request(fd, 0x0055, advertisingData(a, r)); e != nil {
 		return e
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Printf("ADV_CONFIG instance=%d connectable=1 min_ms=%d max_ms=%d timeout_s=%d adv_bytes=%d scan_bytes=%d adv_sha=%s\n",
+		1, 64, 64, duration/time.Second+3, len(a), len(r), advFingerprint(a, r))
 	fmt.Println("Anuncio y scan response aceptados")
 	run()
 	return nil
@@ -361,7 +422,7 @@ func liveLEHandle(peer [6]byte) (uint16, bool, error) {
 	return 0, false, nil
 }
 
-func observeLink(mac net.HardwareAddr) (func(), error) {
+func observeLink(mac net.HardwareAddr, reportOtherConnections ...bool) (func(), error) {
 	fd, err := unix.Socket(unix.AF_BLUETOOTH, unix.SOCK_RAW|unix.SOCK_CLOEXEC, 1)
 	if err != nil {
 		return nil, err
@@ -371,6 +432,9 @@ func observeLink(mac net.HardwareAddr) (func(), error) {
 		return nil, err
 	}
 	d := &linkObserver{}
+	if len(reportOtherConnections) > 0 {
+		d.reportOtherConnections = reportOtherConnections[0]
+	}
 	liveLink = d
 	for i := range d.peer {
 		d.peer[i] = mac[5-i]
