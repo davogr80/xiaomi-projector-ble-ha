@@ -1,5 +1,5 @@
 name: "HOGP Daemon Xiaomi (provisional)"
-version: "0.2.5"
+version: "0.2.6"
 slug: "hogpd"
 description: "PROVISIONAL Y SIN VALIDAR EN CAMPO: mando HOGP persistente para el proyector Xiaomi MiProjLAS2; API loopback /state, /key y /quiet. Requiere vínculo existente o ventana --commission explícita."
 url: "https://github.com/davogr80/xiaomi-projector-ble-ha"

@@ -1,11 +1,15 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:3.20
 ARG GO_BUILD_IMAGE=golang:1.26-alpine
-ARG BUILD_VERSION=0.2.5
+ARG BUILD_VERSION=0.2.6
 # Supervisor usa esta carpeta (addon-hogpd/) como contexto de build, no la raiz
 # del repo, asi que el codigo Go no esta disponible por COPY local. Por eso el
 # builder clona el propio repo de GitHub en build-time y compila desde ahi.
+# REPO_REF fija un SHA exacto (no una rama) a proposito: "refs/heads/main" es
+# el mismo texto en cada build, asi que el cache de Docker reutilizaba el
+# clon viejo aunque hubiera commits nuevos en GitHub. Fijar el SHA cambia el
+# texto de esta instruccion en cada despliegue real y revienta el cache.
 ARG REPO_URL=https://github.com/davogr80/xiaomi-projector-ble-ha.git
-ARG REPO_REF=refs/heads/main
+ARG REPO_REF=2d8a7671a584d100a9f5b8db540cb0f93fa7ac76
 
 # --- builder: clona el repo y compila el binario Linux/ARM64 desde el fuente.
 FROM ${GO_BUILD_IMAGE} AS builder
