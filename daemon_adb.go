@@ -170,13 +170,18 @@ func adbConnectRefusal(output []byte) string {
 	return ""
 }
 
-// adbDeviceOffline recognises only the transport state the field remedy was
-// proven for. Every other adb failure keeps the original retry behaviour.
+// Both a stale "device offline" transport and a freshly started daemon ADB
+// with no transport at all ("device '<target>' not found") are repaired by the
+// same disconnect/connect sequence. Other adb failures keep their original
+// retry behaviour.
+var adbNoTransport = regexp.MustCompile(`(?i)\bdevice\s+.*\bnot found\b`)
+
 func adbDeviceOffline(err error) bool {
 	if err == nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(adbDetail(err)), "device offline")
+	text := strings.ToLower(adbDetail(err))
+	return strings.Contains(text, "device offline") || adbNoTransport.MatchString(text)
 }
 
 // adbReconnect performs the manual recovery sequence that worked on the

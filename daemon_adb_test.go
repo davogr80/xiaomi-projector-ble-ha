@@ -484,12 +484,51 @@ func TestADBDeviceOfflineDetectionIsSpecific(t *testing.T) {
 	}{
 		{"ADB command failed: adb: device offline", true},
 		{"ADB command failed: error: device offline", true},
+		{"adb: device not found", true},
+		{"adb: device '192.0.2.99:5555' not found", true},
 		{"ADB command failed: adb: unauthorized", false},
 		{"ADB command failed: connection refused (timeout 5s)", false},
 	} {
 		got := adbDeviceOffline(fmt.Errorf("%s", tc.text))
 		if got != tc.want {
 			t.Errorf("adbDeviceOffline(%q)=%v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+// Un daemon ADB recien arrancado no tiene transporte: el primer "am start"
+// con -s responde "device '<target>' not found" (no "device offline"). El
+// auto-AddRemote debe reconectar igual y reintentar, no esperar 20 s.
+func TestAddRemoteReconnectsWhenADBTargetNotYetKnown(t *testing.T) {
+	logs := captureADBLogs(t)
+	const target = "192.0.2.99:5555"
+	calls := stubADB(t,
+		adbReply{err: fmt.Errorf("adb: device '%s' not found", target)},
+		adbReply{output: []byte("disconnected " + target)},
+		adbReply{output: []byte("connected to " + target)},
+		adbReply{output: []byte("Starting: Intent { act=com.xiaomi.mitv.settings.ADD_REMOTE }")},
+	)
+	if err := adbStartAddRemote(context.Background(), target, time.Now().Add(10*time.Second)); err != nil {
+		t.Fatalf("addremote must succeed after reconnect: %v", err)
+	}
+	if len(*calls) != 4 {
+		t.Fatalf("adb calls=%d, want 4: %q", len(*calls), *calls)
+	}
+	first := strings.Join((*calls)[0], " ")
+	if !strings.Contains(first, " am start ") || !strings.Contains(first, addRemoteAction) {
+		t.Fatalf("first call must be am start: %q", (*calls)[0])
+	}
+	if !strings.Contains(strings.Join((*calls)[1], " "), "disconnect") ||
+		!strings.Contains(strings.Join((*calls)[2], " "), "connect") {
+		t.Fatalf("expected disconnect/connect retry: %q", *calls)
+	}
+	if !strings.Contains(strings.Join((*calls)[3], " "), " am start ") {
+		t.Fatalf("last call must retry am start: %q", (*calls)[3])
+	}
+	text := logs.String()
+	for _, want := range []string{"HOGPD_ADB_ADDREMOTE_START", "HOGPD_ADB_RECONNECT_OK", "HOGPD_ADB_ADDREMOTE_OK"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in logs:\n%s", want, text)
 		}
 	}
 }

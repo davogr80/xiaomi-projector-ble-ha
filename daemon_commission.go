@@ -565,6 +565,14 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	}
 	atStart := d.currentBonded()
 	d.mu.Lock()
+	// The startup path does not go through reserveCommissionStart, so hold the
+	// same guard here. The 1 s supervisor must not close a window whose D-Bus
+	// registration is still in progress. The hot API already holds the guard;
+	// in that case only its caller releases it.
+	ownsReservation := !d.commissionStarting
+	if ownsReservation {
+		d.commissionStarting = true
+	}
 	d.commissioning = true
 	d.commissionUntil = until
 	d.passkeyFIFO = fifo
@@ -572,6 +580,11 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	d.bondedAtStart = atStart
 	d.passkeyPending = nil
 	d.mu.Unlock()
+	defer func() {
+		if ownsReservation {
+			d.releaseCommissionStart()
+		}
+	}()
 
 	agent := &commissionAgent{d: d, peer: d.peer, justWorks: method == pairingJustWorks, adbPasskey: method == pairingADB}
 	if err := d.c.Export(agent, commissionAgentPath, "org.bluez.Agent1"); err != nil {
@@ -712,6 +725,12 @@ func commissionOutcome(active, pairSeen, bonded, bondedAtStart bool, until, now 
 // or the deadline expires. The daemon keeps running either way.
 func (d *daemon) commissionCheck() {
 	d.mu.Lock()
+	if d.commissionStarting {
+		// startCommission has marked the window open but has not finished
+		// exporting/registering the agent or setting Pairable yet.
+		d.mu.Unlock()
+		return
+	}
 	active := d.commissioning
 	until := d.commissionUntil
 	pairSeen := d.pairSeen
