@@ -49,6 +49,27 @@ func newAPIHandler(ctrl daemonControl, token string) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "result": res})
 	})
+	mux.HandleFunc("/quiet", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIError(w, &apiError{Status: 405, Code: "method_not_allowed"})
+			return
+		}
+		if !hasJSONContentType(r.Header.Get("Content-Type")) {
+			writeAPIError(w, &apiError{Status: 415, Code: "unsupported_media_type"})
+			return
+		}
+		if token != "" && r.Header.Get("X-Hogpd-Token") != token {
+			writeAPIError(w, &apiError{Status: 401, Code: "unauthorized"})
+			return
+		}
+		seconds, err := decodeQuietRequest(r.Body)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		left := ctrl.QuietFor(seconds)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "quiet_seconds": left})
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, &apiError{Status: 404, Code: "not_found"})
 	})
@@ -94,6 +115,42 @@ func decodeKeyRequest(body io.Reader) (string, *apiError) {
 		return "", &apiError{Status: 400, Code: "unknown_key"}
 	}
 	return req.Name, nil
+}
+
+// decodeQuietRequest accepts an empty body (default window) or exactly
+// {"seconds":N} with 1 <= N <= maxQuietSeconds. It never accepts negative or
+// zero values silently: the caller must ask for a real window.
+func decodeQuietRequest(body io.Reader) (int, *apiError) {
+	limited := io.LimitReader(body, maxRequestBody+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return 0, &apiError{Status: 400, Code: "bad_request"}
+	}
+	if len(data) > maxRequestBody {
+		return 0, &apiError{Status: 413, Code: "request_too_large"}
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return defaultQuietSeconds, nil
+	}
+	var req struct {
+		Seconds *int `json:"seconds"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return 0, &apiError{Status: 400, Code: "bad_json"}
+	}
+	var extra interface{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return 0, &apiError{Status: 400, Code: "trailing_data"}
+	}
+	if req.Seconds == nil {
+		return defaultQuietSeconds, nil
+	}
+	if *req.Seconds < 1 || *req.Seconds > maxQuietSeconds {
+		return 0, &apiError{Status: 400, Code: "invalid_seconds"}
+	}
+	return *req.Seconds, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

@@ -178,6 +178,73 @@ func TestTokenIsOptionalButEnforced(t *testing.T) {
 	}
 }
 
+func TestQuietRoute(t *testing.T) {
+	cases := []struct {
+		name    string
+		ctype   string
+		body    string
+		status  int
+		errCode string
+		seconds int
+		calls   int
+	}{
+		{"ventana explícita", "application/json", `{"seconds":30}`, 200, "", 30, 1},
+		{"vacío usa el valor por defecto", "application/json", `{}`, 200, "", defaultQuietSeconds, 1},
+		{"cuerpo vacío usa el valor por defecto", "application/json", ``, 200, "", defaultQuietSeconds, 1},
+		{"cero inválido", "application/json", `{"seconds":0}`, 400, "invalid_seconds", 0, 0},
+		{"demasiado largo", "application/json", `{"seconds":601}`, 400, "invalid_seconds", 0, 0},
+		{"campo extra", "application/json", `{"seconds":30,"force":true}`, 400, "bad_json", 0, 0},
+		{"json roto", "application/json", `{"seconds":`, 400, "bad_json", 0, 0},
+		{"dos objetos", "application/json", `{"seconds":30}{"seconds":60}`, 400, "trailing_data", 0, 0},
+		{"sin content-type", "", `{"seconds":30}`, 415, "unsupported_media_type", 0, 0},
+		{"cuerpo grande", "application/json", `{"seconds":` + strings.Repeat("1", maxRequestBody) + `}`, 413, "request_too_large", 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &fakeControl{}
+			h := newAPIHandler(c, "")
+			resp, body := do(t, h, http.MethodPost, "/quiet", tc.ctype, tc.body)
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d, quiero %d (body=%v)", resp.StatusCode, tc.status, body)
+			}
+			if tc.errCode != "" && body["error"] != tc.errCode {
+				t.Fatalf("error=%v, quiero %s", body["error"], tc.errCode)
+			}
+			if c.quietCalls != tc.calls {
+				t.Fatalf("llamadas=%d, quiero %d", c.quietCalls, tc.calls)
+			}
+			if tc.calls > 0 {
+				if c.quiet != tc.seconds {
+					t.Fatalf("seconds=%d, quiero %d", c.quiet, tc.seconds)
+				}
+				if body["quiet_seconds"] != float64(tc.seconds) || body["ok"] != true {
+					t.Fatalf("body=%v", body)
+				}
+			}
+		})
+	}
+	// Only POST, and the token rule is the same as /key.
+	c := &fakeControl{}
+	h := newAPIHandler(c, "s3cr3t")
+	if resp, _ := do(t, h, http.MethodGet, "/quiet", "", ""); resp.StatusCode != 405 {
+		t.Fatalf("GET status=%d", resp.StatusCode)
+	}
+	if resp, _ := do(t, h, http.MethodPost, "/quiet", "application/json", `{"seconds":30}`); resp.StatusCode != 401 {
+		t.Fatalf("sin token status=%d", resp.StatusCode)
+	}
+	if c.quietCalls != 0 {
+		t.Fatalf("sin token no debe aplicarse: %d", c.quietCalls)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/quiet", strings.NewReader(`{"seconds":30}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Hogpd-Token", "s3cr3t")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("con token status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestUnknownRoute(t *testing.T) {
 	h := newAPIHandler(&fakeControl{}, "")
 	if resp, _ := do(t, h, http.MethodGet, "/power", "", ""); resp.StatusCode != 404 {
