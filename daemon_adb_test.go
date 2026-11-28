@@ -398,6 +398,124 @@ func TestReadPasskeyADBStopsOnCancel(t *testing.T) {
 	}
 }
 
+// Un ADB que queda en "device offline" no se recupera repitiendo el mismo
+// dump: el remedio probado en campo es disconnect+connect sobre el MISMO target
+// antes del siguiente reintento, sin ampliar la ventana.
+func TestReadPasskeyADBReconnectsOnDeviceOfflineBeforeRetry(t *testing.T) {
+	logs := captureADBLogs(t)
+	const target = "10.23.4.5:5555"
+	calls := stubADB(t,
+		adbReply{output: []byte("connected to " + target + "\n")},
+		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
+		adbReply{output: []byte("disconnected " + target + "\n")},
+		adbReply{output: []byte("connected to " + target + "\n")},
+		adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="482 019"/></hierarchy>`)},
+	)
+
+	got, err := readPasskeyADB(target, 3*time.Second, nil)
+	if err != nil || got != 482019 {
+		t.Fatalf("passkey=%d err=%v, want 482019 after reconnecting", got, err)
+	}
+	want := []string{
+		"connect " + target,
+		"-s " + target + " shell " + adbDumpCommand,
+		"disconnect " + target,
+		"connect " + target,
+		"-s " + target + " shell " + adbDumpCommand,
+	}
+	if len(*calls) != len(want) {
+		t.Fatalf("adb called %d times, want %d: %q", len(*calls), len(want), *calls)
+	}
+	for i := range want {
+		if strings.Join((*calls)[i], " ") != want[i] {
+			t.Errorf("call %d = %q, want %q", i, (*calls)[i], want[i])
+		}
+	}
+	text := logs.String()
+	for _, marker := range []string{"HOGPD_ADB_DUMP_FAILED", "HOGPD_ADB_RECONNECT", "HOGPD_ADB_PASSKEY_FOUND"} {
+		if !strings.Contains(text, marker) {
+			t.Errorf("missing %q in logs:\n%s", marker, text)
+		}
+	}
+	if strings.Contains(text, "482019") || strings.Contains(text, "482 019") {
+		t.Fatalf("the passkey leaked into the reconnect logs:\n%s", text)
+	}
+}
+
+// Solo "device offline" dispara el ciclo disconnect/connect. Otros fallos
+// (unauthorized, timeout) conservan el bucle de reintento anterior.
+func TestReadPasskeyADBDoesNotReconnectOnOtherDumpErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"unauthorized", fmt.Errorf("ADB command failed: adb: unauthorized")},
+		{"timeout", fmt.Errorf("ADB command failed: connection refused (timeout 5s)")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureADBLogs(t)
+			const target = "10.23.4.5:5555"
+			calls := stubADB(t,
+				adbReply{output: []byte("connected to " + target + "\n")},
+				adbReply{err: tc.err},
+				adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>`)},
+			)
+			got, err := readPasskeyADB(target, 3*time.Second, nil)
+			if err != nil || got != 12345 {
+				t.Fatalf("passkey=%d err=%v, want 12345 after a plain retry", got, err)
+			}
+			if len(*calls) != 3 {
+				t.Fatalf("adb called %d times, want 3: %q", len(*calls), *calls)
+			}
+			if strings.Contains(strings.Join(strings.Fields(logs.String()), " "), "HOGPD_ADB_RECONNECT") {
+				t.Fatalf("%s must not trigger a reconnect:\n%s", tc.name, logs.String())
+			}
+			if strings.Contains(logs.String(), "012345") {
+				t.Fatalf("the passkey leaked into logs:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+func TestADBDeviceOfflineDetectionIsSpecific(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"ADB command failed: adb: device offline", true},
+		{"ADB command failed: error: device offline", true},
+		{"ADB command failed: adb: unauthorized", false},
+		{"ADB command failed: connection refused (timeout 5s)", false},
+	} {
+		got := adbDeviceOffline(fmt.Errorf("%s", tc.text))
+		if got != tc.want {
+			t.Errorf("adbDeviceOffline(%q)=%v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+func TestADBReconnectDoesNotClaimSuccessWhenDisconnectFails(t *testing.T) {
+	logs := captureADBLogs(t)
+	const target = "10.23.4.5:5555"
+	stubADB(t,
+		adbReply{output: []byte("connected to " + target + "\n")},
+		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
+		adbReply{err: fmt.Errorf("ADB command failed: device not found")},
+		adbReply{output: []byte("connected to " + target + "\n")},
+		adbReply{output: []byte(`<hierarchy><node text="012345"/></hierarchy>`)},
+	)
+	if got, err := readPasskeyADB(target, 3*time.Second, nil); err != nil || got != 12345 {
+		t.Fatalf("passkey=%d err=%v, want the retry to continue", got, err)
+	}
+	text := logs.String()
+	if !strings.Contains(text, "HOGPD_ADB_RECONNECT_FAILED stage=disconnect") {
+		t.Fatalf("disconnect failure must be logged:\n%s", text)
+	}
+	if strings.Contains(text, "HOGPD_ADB_RECONNECT_OK") {
+		t.Fatalf("a partial reconnect must not be reported as OK:\n%s", text)
+	}
+}
+
 func TestRunADBReportsStderrDiagnostic(t *testing.T) {
 	dir := t.TempDir()
 	adbPath := filepath.Join(dir, "adb")

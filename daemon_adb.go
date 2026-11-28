@@ -170,6 +170,46 @@ func adbConnectRefusal(output []byte) string {
 	return ""
 }
 
+// adbDeviceOffline recognises only the transport state the field remedy was
+// proven for. Every other adb failure keeps the original retry behaviour.
+func adbDeviceOffline(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(adbDetail(err)), "device offline")
+}
+
+// adbReconnect performs the manual recovery sequence that worked on the
+// projector: disconnect and connect the configured target before the next dump.
+// It runs inside the existing passkey window and never logs the dump contents.
+func adbReconnect(ctx context.Context, target string, deadline time.Time) {
+	adbLogf("HOGPD_ADB_RECONNECT_START target=%s", target)
+	failed := false
+	for _, stage := range []string{"disconnect", "connect"} {
+		remaining := time.Until(deadline)
+		if ctx.Err() != nil || remaining <= 0 {
+			return
+		}
+		out, err := adbRun(ctx, min(adbCommandLimit, remaining), stage, target)
+		refusal := adbConnectRefusal(out)
+		clear(out)
+		if err != nil || refusal != "" {
+			detail := adbDetail(err)
+			if refusal != "" {
+				detail = refusal
+			}
+			if detail == "" {
+				detail = "no response"
+			}
+			adbLogf("HOGPD_ADB_RECONNECT_FAILED stage=%s target=%s detail=%q", stage, target, detail)
+			failed = true
+		}
+	}
+	if !failed {
+		adbLogf("HOGPD_ADB_RECONNECT_OK target=%s", target)
+	}
+}
+
 // adbDumpCommand reads the UI hierarchy through a device-side temp file.
 // `uiautomator dump /dev/stdout` does not work on the MiProjLAS2 (Android
 // 6.0.1): that build only writes the XML to a real path and is then killed, so
@@ -301,6 +341,9 @@ func readPasskeyADB(target string, timeout time.Duration, cancel <-chan struct{}
 		case readErr != nil:
 			clear(output)
 			adbLogf("HOGPD_ADB_DUMP_FAILED n=%d detail=%q", attempt, adbDetail(readErr))
+			if adbDeviceOffline(readErr) {
+				adbReconnect(ctx, target, deadline)
+			}
 		default:
 			clear(output)
 			adbLogf("HOGPD_ADB_DUMP_EMPTY n=%d", attempt)
