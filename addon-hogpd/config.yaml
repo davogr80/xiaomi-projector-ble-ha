@@ -11,6 +11,10 @@ init: false
 host_network: true
 host_dbus: true
 full_access: true
+# stdin habilita hassio.app_stdin/addon_stdin: entrega el passkey cuando el
+# operador no tiene vía de red a la FIFO 0600 ni a la API loopback (p.ej. el
+# add-on de SSH vive en un network namespace distinto al de host_network).
+stdin: true
 privileged:
   - NET_ADMIN
   - NET_RAW
