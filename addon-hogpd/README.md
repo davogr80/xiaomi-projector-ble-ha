@@ -40,7 +40,8 @@ privilegios amplios cuando se desactiva el modo de protección.
 | `token` | password | `""` | Si no está vacío, `/key` y `/quiet` exigen `X-Hogpd-Token` |
 | `commission` | bool | `false` | Abre ventana de alta explícita. **Nunca** borra vínculos |
 | `commission_window` | int(1,60) | `5` | Minutos de la ventana de alta |
-| `pairing_method` | `passkey` o `justworks` | `passkey` | Método de emparejamiento durante la ventana de alta |
+| `pairing_method` | `passkey`, `justworks` o `adb` | `passkey` | Método de emparejamiento durante la ventana de alta |
+| `adb_target` | str | `""` | IPv4 privada y puerto ADB, obligatorios solo con `pairing_method: adb` |
 
 En las opciones del add-on, activa `commission: true` y elige
 `pairing_method`. Con `commission: false` se ignora el método.
@@ -51,12 +52,28 @@ En las opciones del add-on, activa `commission: true` y elige
   `POST /commission/pin` cuando el daemon los solicite. La API loopback
   entrega el PIN al FIFO `/run/hogpd-passkey.fifo`.
 - **`justworks` (opcional).** El agente se registra como `NoInputNoOutput`
-  y acepta automáticamente `RequestConfirmation` para el peer configurado
-  mientras la ventana esté abierta. El vínculo queda **sin autenticar**.
+  y acepta automáticamente `RequestAuthorization` o `RequestConfirmation` de
+  BlueZ, solo para el peer configurado mientras la ventana esté abierta.
+  El vínculo queda **sin autenticar**.
   Los límites de la aceptación son la MAC configurada y el tiempo de la
   ventana. Un dispositivo que suplante esa MAC puede pasar el filtro.
-  El flujo de confirmación automática sigue pendiente de validación con
-  el proyector real.
+  La aceptación automática por autorización/confirmación sigue pendiente de
+  validación con el proyector real.
+- **`adb` (passkey autenticado y automático).** Conserva `KeyboardOnly` y el
+  emparejamiento autenticado: durante `RequestPasskey`, el daemon conecta al
+  `adb_target` configurado y consulta `uiautomator dump /dev/stdout` hasta leer
+  un código de seis dígitos inequívoco o vencer el límite (máximo 60 s). El XML se
+  transmite por stdout, se analiza en memoria y su búfer se borra; no se crea
+  archivo temporal con el PIN, ni se registra, ni se envía por argv/FIFO/API.
+  El método sigue restringido al peer Bluetooth configurado y a la ventana de
+  alta. Requiere depuración ADB por red activada, destino IPv4 privado `host:puerto`
+  y que el proyector ya confíe en la clave ADB del add-on. La clave se guarda
+  bajo `/data/.android` (el cliente ADB usa `$HOME/.android/adbkey`; el add-on
+  fija `HOME=/data`) con permisos restringidos y persiste entre reinicios.
+  Si aún no confía en esa clave, Android puede exigir una autorización única
+  en pantalla antes del alta; por tanto, no se puede prometer cero intervención
+  inicial. ADB/UIAutomator y la lectura del diálogo todavía no se han probado
+  con el hardware real.
 
 Para enviar el PIN en modo `passkey`:
 
@@ -205,3 +222,10 @@ El ejemplo se prueba offline con
   futuro.
 - El add-on no arregla la causa raíz de §7.9 (Android pierde el bond tras un
   reinicio real). Es transporte y empaquetado, no emparejamiento.
+- JustWorks sigue sin validación en hardware. El log de campo previo termina
+  tras `PAIRING_REQUEST` con desconexión remota `reason=0x13`, sin
+  `HOGPD_JUSTWORKS_*` ni `HOGPD_AGENT_REJECTED`. Se corrigió y se cubrió en
+  tests un rechazo real de `RequestAuthorization` en modo JustWorks, pero el
+  log no demuestra que BlueZ llegara al agente ni que ese fallo explique el
+  corte observado. No considerar el pairing resuelto hasta comprobar el bond
+  de extremo a extremo.

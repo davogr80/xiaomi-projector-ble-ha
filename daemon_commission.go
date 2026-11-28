@@ -17,9 +17,10 @@ import (
 const commissionAgentPath = dbus.ObjectPath("/hogpd/agent")
 
 type commissionAgent struct {
-	d         *daemon
-	peer      dbus.ObjectPath
-	justWorks bool
+	d          *daemon
+	peer       dbus.ObjectPath
+	justWorks  bool
+	adbPasskey bool
 }
 
 func rejected() *dbus.Error { return dbus.NewError("org.bluez.Error.Rejected", nil) }
@@ -47,25 +48,30 @@ func (a *commissionAgent) DisplayPinCode(p dbus.ObjectPath, _ string) *dbus.Erro
 	return a.onlyPeer("DisplayPinCode", p)
 }
 
-// RequestConfirmation permits an unauthenticated bond only in JustWorks mode.
-// The peer MAC is a filter and does not authenticate the device.
-func (a *commissionAgent) RequestConfirmation(p dbus.ObjectPath, _ uint32) *dbus.Error {
+// allowJustWorks accepts the selected peer only while commissioning is active.
+// BlueZ may use RequestAuthorization for an SSP JustWorks exchange that does
+// not require numeric confirmation, so both Agent1 callbacks share this gate.
+func (a *commissionAgent) allowJustWorks(p dbus.ObjectPath, method, event string) *dbus.Error {
 	if !a.justWorks || p != a.peer {
-		return a.onlyPeer("RequestConfirmation", p)
+		return a.onlyPeer(method, p)
 	}
 	a.d.mu.Lock()
 	if !a.d.commissioning || !time.Now().Before(a.d.commissionUntil) {
 		a.d.mu.Unlock()
-		return a.onlyPeer("RequestConfirmation", p)
+		return a.onlyPeer(method, p)
 	}
 	a.d.pairSeen = true
 	a.d.mu.Unlock()
-	fmt.Println("HOGPD_JUSTWORKS_CONFIRMED")
+	fmt.Println(event)
 	return nil
 }
 
+func (a *commissionAgent) RequestConfirmation(p dbus.ObjectPath, _ uint32) *dbus.Error {
+	return a.allowJustWorks(p, "RequestConfirmation", "HOGPD_JUSTWORKS_CONFIRMED")
+}
+
 func (a *commissionAgent) RequestAuthorization(p dbus.ObjectPath) *dbus.Error {
-	return a.onlyPeer("RequestAuthorization", p)
+	return a.allowJustWorks(p, "RequestAuthorization", "HOGPD_JUSTWORKS_AUTHORIZED")
 }
 
 func (a *commissionAgent) AuthorizeService(p dbus.ObjectPath, _ string) *dbus.Error {
@@ -76,9 +82,9 @@ func (a *commissionAgent) DisplayPasskey(p dbus.ObjectPath, _ uint32, _ uint16) 
 	return a.onlyPeer("DisplayPasskey", p)
 }
 
-// RequestPasskey handles Passkey Entry: the TV shows a six-digit code
-// and the operator submits it through the 0600 FIFO. The value is never
-// logged, echoed, stored or placed in argv.
+// RequestPasskey handles Passkey Entry. The code is either submitted through
+// the 0600 FIFO or read from the configured ADB target, and is never logged,
+// echoed, stored or placed in argv.
 func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error) {
 	if a.justWorks {
 		return 0, a.onlyPeer("RequestPasskey", p)
@@ -88,14 +94,18 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	}
 	wait := a.d.passkeyWait()
 	if wait <= 0 {
-		// The window is gone: never hold the D-Bus call past its deadline.
 		fmt.Println("HOGPD_PASSKEY_NOT_SUBMITTED window_expired=true")
 		return 0, rejected()
 	}
 	fmt.Printf("HOGPD_PASSKEY_REQUIRED timeout_seconds=%d\n", int(wait/time.Second))
 	cancel := a.d.beginPasskeyWait()
-	fifo := a.d.passkeyPath()
-	n, err := readPasskeyFIFOCancel(fifo, wait, cancel)
+	var n uint32
+	var err error
+	if a.adbPasskey {
+		n, err = readPasskeyADB(a.d.adbTarget, wait, cancel)
+	} else {
+		n, err = readPasskeyFIFOCancel(a.d.passkeyPath(), wait, cancel)
+	}
 	a.d.endPasskeyWait(cancel)
 	if err != nil {
 		fmt.Println("HOGPD_PASSKEY_NOT_SUBMITTED")
@@ -136,20 +146,22 @@ func (d *daemon) SubmitPasskey(pin string) *apiError {
 	return nil
 }
 
-// passkeyWait is the time left for this window, capped at one minute. BlueZ
+// passkeyWait is the time left for an active commissioning window, capped at
+// one minute. Without an active, unexpired window it returns zero. BlueZ
 // blocks the pairing on this call, so it must never outlive the window.
 func (d *daemon) passkeyWait() time.Duration {
 	d.mu.Lock()
+	if !d.commissioning || d.commissionUntil.IsZero() {
+		d.mu.Unlock()
+		return 0
+	}
 	until := d.commissionUntil
 	d.mu.Unlock()
-	wait := 60 * time.Second
-	if !until.IsZero() {
-		left := time.Until(until)
-		if left < wait {
-			wait = left
-		}
+	left := time.Until(until)
+	if left <= 0 {
+		return 0
 	}
-	return wait
+	return min(60*time.Second, left)
 }
 
 // beginPasskeyWait registers the live wait so Cancel can abort it.
@@ -251,33 +263,45 @@ func readPasskeyFIFOCancel(path string, timeout time.Duration, cancel <-chan str
 const (
 	pairingPasskey   = "passkey"
 	pairingJustWorks = "justworks"
+	pairingADB       = "adb"
 )
 
 func pairingCapability(method string) (string, error) {
 	switch method {
-	case "", pairingPasskey:
+	case "", pairingPasskey, pairingADB:
 		return "KeyboardOnly", nil
 	case pairingJustWorks:
 		return "NoInputNoOutput", nil
 	default:
-		return "", fmt.Errorf("pairing-method inválido: usa passkey o justworks")
+		return "", fmt.Errorf("pairing-method inválido: usa passkey, justworks o adb")
 	}
 }
 
-// startCommission registers the selected agent and makes the adapter pairable
-// for the window. Passkey Entry also creates the FIFO. finishCommission or
-// abortCommission reverses these steps.
-func (d *daemon) startCommission(until time.Time, fifo, method string) error {
-	capability, err := pairingCapability(method)
-	if err != nil {
+func validatePairingSettings(method, adbTarget string) error {
+	if _, err := pairingCapability(method); err != nil {
 		return err
 	}
+	if method == pairingADB {
+		return validateADBTarget(adbTarget)
+	}
+	return nil
+}
+
+// startCommission registers the selected agent and makes the adapter pairable
+// for the window. Passkey Entry creates a FIFO only in manual mode; finishCommission
+// or abortCommission reverses these steps.
+func (d *daemon) startCommission(until time.Time, fifo, method string) error {
+	if err := validatePairingSettings(method, d.adbTarget); err != nil {
+		return err
+	}
+	capability, _ := pairingCapability(method)
 	if !until.After(time.Now()) {
 		return fmt.Errorf("commissioning window already expired")
 	}
-	if method == pairingJustWorks {
+	switch method {
+	case pairingJustWorks, pairingADB:
 		fifo = ""
-	} else {
+	default:
 		if fifo == "" {
 			return fmt.Errorf("passkey fifo path empty")
 		}
@@ -298,7 +322,7 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	d.passkeyPending = nil
 	d.mu.Unlock()
 
-	agent := &commissionAgent{d: d, peer: d.peer, justWorks: method == pairingJustWorks}
+	agent := &commissionAgent{d: d, peer: d.peer, justWorks: method == pairingJustWorks, adbPasskey: method == pairingADB}
 	if err := d.c.Export(agent, commissionAgentPath, "org.bluez.Agent1"); err != nil {
 		d.abortCommission()
 		return fmt.Errorf("export agent: %w", err)

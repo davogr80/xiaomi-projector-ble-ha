@@ -20,6 +20,14 @@ if bashio::config.true 'commission'; then
     WINDOW="$(bashio::config 'commission_window')"
     PAIRING_METHOD="$(bashio::config 'pairing_method')"
     set -- "$@" --commission --pairing-method="${PAIRING_METHOD:-passkey}" --commission-window "${WINDOW}m" --passkey-fifo /run/hogpd-passkey.fifo
+    if [ "$PAIRING_METHOD" = "adb" ]; then
+        ADB_TARGET="$(bashio::config 'adb_target')"
+        umask 077
+        mkdir -p /data/.android
+        chmod 0700 /data/.android
+        export HOME=/data
+        set -- "$@" --adb-target="${ADB_TARGET}"
+    fi
     bashio::log.warning "HOGPD_COMMISSION habilitado por options: ventana explícita de ${WINDOW} min"
 fi
 
