@@ -209,10 +209,10 @@ func (d *linkObserver) accept(b []byte) string {
 			switch p[8] {
 			case 0x01:
 				d.noteSMPLocked(0x01, time.Now())
-				return fmt.Sprintf("SMP direction=RX handle=0x%04x opcode=0x01 PAIRING_REQUEST", d.handle)
+				return fmt.Sprintf("SMP direction=RX handle=0x%04x opcode=0x01 PAIRING_REQUEST%s", d.handle, smpPairingRequestFields(p[8:]))
 			case 0x05:
 				d.noteSMPLocked(0x05, time.Now())
-				return fmt.Sprintf("SMP direction=RX handle=0x%04x opcode=0x05 PAIRING_FAILED", d.handle)
+				return fmt.Sprintf("SMP direction=RX handle=0x%04x opcode=0x05 PAIRING_FAILED%s", d.handle, smpPairingFailedReason(p[8:]))
 			}
 			return ""
 		}
@@ -261,4 +261,49 @@ func (d *linkObserver) accept(b []byte) string {
 		}
 	}
 	return ""
+}
+
+// smpIOCapabilityName maps the SMP IO Capability byte the peer announces.
+// The value decides which association model SMP can select, so it has to be
+// readable in the field log (0x02 KeyboardOnly with MITM is exactly the
+// combination the projector has to accept or reject).
+func smpIOCapabilityName(v byte) string {
+	switch v {
+	case 0x00:
+		return "DisplayOnly"
+	case 0x01:
+		return "DisplayYesNo"
+	case 0x02:
+		return "KeyboardOnly"
+	case 0x03:
+		return "NoInputNoOutput"
+	case 0x04:
+		return "KeyboardDisplay"
+	}
+	return fmt.Sprintf("0x%02x", v)
+}
+
+// smpPairingRequestFields summarises the public SMP Pairing Request
+// parameters: opcode(1) io_capability(1) oob(1) auth_req(1) max_key_size(1)
+// initiator_key_distribution(1) responder_key_distribution(1). Only the
+// negotiation fields are printed; no key material is ever derived from them.
+// A truncated PDU yields nothing rather than invented values.
+func smpPairingRequestFields(pdu []byte) string {
+	if len(pdu) < 7 {
+		return ""
+	}
+	ioCap, oob, authReq, keySize := pdu[1], pdu[2], pdu[3], pdu[4]
+	return fmt.Sprintf(" io_cap=%s oob=%d auth_req=0x%02x bonding=%d mitm=%d sc=%d key_size=%d",
+		smpIOCapabilityName(ioCap), oob, authReq,
+		authReq&0x01, (authReq>>2)&0x01, (authReq>>3)&0x01, keySize)
+}
+
+// smpPairingFailedReason exposes the SMP reason byte of a Pairing Failed PDU.
+// Without it the log cannot tell "Pairing Not Supported" (0x05) from an
+// authentication or confirmation failure.
+func smpPairingFailedReason(pdu []byte) string {
+	if len(pdu) < 2 {
+		return ""
+	}
+	return fmt.Sprintf(" reason=0x%02x", pdu[1])
 }

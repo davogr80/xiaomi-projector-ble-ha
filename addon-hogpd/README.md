@@ -46,6 +46,26 @@ privilegios amplios cuando se desactiva el modo de protección.
 En las opciones del add-on, activa `commission: true` y elige
 `pairing_method`. Con `commission: false` se ignora el método.
 
+### Validar y guardar desde la API del Supervisor
+
+Si `POST /addons/a8434a44_hogpd/options/validate` devuelve
+`Missing option 'peer' in root`, comprueba la estructura del JSON.
+Para validar, envía las opciones directamente en la raíz del cuerpo.
+Para guardar mediante `POST /addons/a8434a44_hogpd/options`, envuelve
+ese mismo objeto en `{"options": {...}}`.
+
+Ejemplo de validación desde una sesión con `SUPERVISOR_TOKEN` disponible:
+
+```sh
+curl -sS http://supervisor/addons/a8434a44_hogpd/options/validate \
+  -H "Authorization: Bearer ${SUPERVISOR_TOKEN}" \
+  --json '{"peer":"AA:BB:CC:DD:EE:01","api":"127.0.0.1:8765","token":"","commission":true,"commission_window":5,"pairing_method":"adb","adb_target":"192.0.2.99:5555"}'
+```
+
+Consulta el [contrato de la API del Supervisor](https://contributors.home-assistant.io/apps/supervisor-api/apps/).
+
+### Métodos de emparejamiento
+
 - **`passkey` (predeterminado).** Es la opción más segura porque el código
   que muestra el proyector autentica el emparejamiento. El agente BlueZ se
   registra como `KeyboardOnly`. Envía los seis dígitos a

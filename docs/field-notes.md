@@ -325,3 +325,37 @@ icono ausente sea solo UI o que afecte a la reconexión.
 **Límites**: sigue sin haber hardware, pairing, anuncio real ni despliegue. El
 rollback `pre-fix-20261127-f5f571f` y la rama `fix/p0-robustez` no se tocan. No
 se despliega hasta la revisión del padre.
+
+## Alta `adb` fallida — 28/11/2026: el log descarta la hipótesis de IO capability
+
+Log real de un intento con `pairing_method=adb`: `LINK CONNECTED` →
+`SMP direction=RX opcode=0x01 PAIRING_REQUEST` → `HOGPD_PASSKEY_REQUIRED
+timeout_seconds=60` → `HOGPD_ADVERTISING_OFF` → `HOGPD_BLOCKED
+reason=not_subscribed` → (≈18 s) `SMP direction=RX opcode=0x05 PAIRING_FAILED`
+→ `LOCAL_DISCONNECT_COMMAND reason=0x05` → `HOGPD_COMMISSION_CANCELLED` →
+`HOGPD_PASSKEY_NOT_SUBMITTED` → `DISCONNECTED reason=0x16`.
+
+- `HOGPD_PASSKEY_REQUIRED` solo se imprime dentro de `RequestPasskey`
+  (`daemon_commission.go`), y BlueZ solo llega ahí **después** de aceptar el
+  intercambio de IO capability y elegir Passkey Entry. Es decir, el 0x05 no es
+  un rechazo de nuestra `KeyboardOnly` durante el intercambio: llega 18 s más
+  tarde, mientras el agente espera un PIN que nunca apareció en pantalla (el
+  lector ADB no encontró ningún texto de seis dígitos en ese intervalo).
+- Por eso **no se cambió `pairingCapability`**. `NoInputNoOutput` en modo `adb`
+  habría degradado el alta a JustWorks sin autenticación, y
+  `DisplayYesNo`/`KeyboardDisplay` habrían hecho que BlueZ pidiera
+  confirmación en vez de `RequestPasskey`. Ninguna de las dos cosas está
+  respaldada por el log.
+- Tampoco existe en el repo un ajuste de AuthReq/IOCapability a nivel HCI/MGMT:
+  `hci_linux.go` solo abre el socket MGMT para anunciar (`0x0054`/`0x0055`) y
+  consultar el controlador; BlueZ deriva el IO capability del nombre del agente
+  registrado por D-Bus y el kernel compone `AuthReq` a partir de él.
+- Se añadieron al log los parámetros públicos del Pairing Request recibido
+  (`io_cap`, `oob`, `auth_req`, `bonding`, `mitm`, `sc`, `key_size`) y el
+  `reason` del Pairing Failed, para medir la negociación en el próximo intento
+  en vez de suponerla. Sin material de clave.
+- **Pendiente, fuera de este repo:** capturar `btmon`/`hcidump` de la ventana
+  completa (petición **y** respuesta SMP) y `logcat -b all` del proyector. Si su
+  Pairing Request trae `mitm=0`/`bonding=0`, o su UI no abre el diálogo de PIN,
+  el fallo está en el lado del proyector (no bondable / asistente sin primer
+  plano) y hay que corregir cómo se dispara el alta, no nuestra capability.
