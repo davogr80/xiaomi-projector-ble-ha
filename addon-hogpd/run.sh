@@ -18,7 +18,8 @@ fi
 set -- --mode daemon --ha-addon --api "${API}"
 if bashio::config.true 'commission'; then
     WINDOW="$(bashio::config 'commission_window')"
-    set -- "$@" --commission --commission-window "${WINDOW}m" --passkey-fifo /run/hogpd-passkey.fifo
+    PAIRING_METHOD="$(bashio::config 'pairing_method')"
+    set -- "$@" --commission --pairing-method="${PAIRING_METHOD:-passkey}" --commission-window "${WINDOW}m" --passkey-fifo /run/hogpd-passkey.fifo
     bashio::log.warning "HOGPD_COMMISSION habilitado por options: ventana explícita de ${WINDOW} min"
 fi
 

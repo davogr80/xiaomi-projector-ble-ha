@@ -105,7 +105,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 	go func() { _ = srv.Serve(ln) }()
 
 	if opts.Commission {
-		if err := d.startCommission(time.Now().Add(opts.CommissionBy), opts.PasskeyFIFO); err != nil {
+		if err := d.startCommission(time.Now().Add(opts.CommissionBy), opts.PasskeyFIFO, opts.PairingMethod); err != nil {
 			fmt.Fprintln(os.Stderr, "HOGPD_COMMISSION_START_FAILED:", err)
 			d.unregisterGATT()
 			_ = srv.Close()

@@ -33,6 +33,7 @@ func main() {
 	layoutFile := flag.String("layout-file", "", "registrar y comparar la huella de handles GATT entre arranques")
 	commission := flag.Bool("commission", false, "ventana explícita de alta para el peer configurado; no borra vínculos")
 	commissionBy := flag.Duration("commission-window", 5*time.Minute, "duración máxima de la ventana de alta")
+	pairingMethod := flag.String("pairing-method", pairingPasskey, "método de alta con --commission: passkey o justworks")
 	passkeyFIFO := flag.String("passkey-fifo", "/run/hogpd-passkey.fifo", "FIFO 0600 para introducir el passkey sin argv ni logs")
 	flag.Parse()
 	// Deja que el adaptador termine transiciones previas (p. ej. parada de
@@ -46,6 +47,12 @@ func main() {
 	if *haAddon && (*mode != "daemon" || *checkBlueZ || *checkConfig) {
 		fmt.Fprintln(os.Stderr, "--ha-addon requiere --mode daemon (opcionalmente con --check-host)")
 		os.Exit(2)
+	}
+	if *commission && *mode == "daemon" {
+		if _, err := pairingCapability(*pairingMethod); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
 	}
 	if (*checkHost || *haAddon) && !*checkConfig && *mode != "inspect" {
 		if !*haAddon {
@@ -105,7 +112,7 @@ func main() {
 	if *mode == "daemon" {
 		runDaemon(c, peer, address, daemonOptions{
 			APIAddr: *apiAddr, ExtraGATT: *hogpExtra, LayoutFile: *layoutFile,
-			Commission: *commission, CommissionBy: *commissionBy, PasskeyFIFO: *passkeyFIFO,
+			Commission: *commission, CommissionBy: *commissionBy, PasskeyFIFO: *passkeyFIFO, PairingMethod: *pairingMethod,
 		})
 		return
 	}

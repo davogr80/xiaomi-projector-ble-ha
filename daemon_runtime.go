@@ -7,19 +7,19 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.2.2"
+const daemonVersion = "0.2.3"
 
-// daemonOptions are the non-destructive runtime knobs. Nothing here can
-// create, remove or repair a bond.
+// daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
 	APIAddr    string
 	ExtraGATT  bool
 	LayoutFile string
 	// Commission opens an explicit, time-bounded pairing window for the one
 	// configured peer. It never removes bonds and is off by default.
-	Commission   bool
-	CommissionBy time.Duration
-	PasskeyFIFO  string
+	Commission    bool
+	CommissionBy  time.Duration
+	PairingMethod string
+	PasskeyFIFO   string
 }
 
 type daemon struct {
@@ -49,7 +49,7 @@ type daemon struct {
 	captureGen uint64
 
 	// Explicit commissioning window. Only the configured peer can use it; the
-	// window ends on the first successful passkey pairing or on deadline.
+	// window ends on the first successful pairing or on deadline.
 	commissioning   bool
 	commissionUntil time.Time
 	passkeyFIFO     string

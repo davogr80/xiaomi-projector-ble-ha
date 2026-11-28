@@ -48,6 +48,8 @@ func TestAddonConfigIsProvisionalAndMatchesDaemon(t *testing.T) {
 	requireMatch(t, cfg, `(?m)^  token: password\?$`, "token opcional en el esquema")
 	// Commissioning must stay opt-in and off by default.
 	requireMatch(t, cfg, `(?m)^\s+commission: false$`, "commission por defecto")
+	requireMatch(t, cfg, `(?m)^  pairing_method: passkey$`, "método de alta predeterminado")
+	requireMatch(t, cfg, `(?m)^  pairing_method: list\(passkey\|justworks\)$`, "métodos de alta admitidos")
 	if regexp.MustCompile(`(?m)^description: ".*(validado|probado en campo)`).MatchString(cfg) {
 		t.Fatal("la descripción no debe afirmar validación en campo")
 	}
@@ -88,6 +90,11 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 		t.Fatal("run.sh no debe activar --commission fuera del condicional")
 	}
 	requireMatch(t, run, `bashio::config\.true 'commission'`, "commission opt-in")
+	requireMatch(t, run, `(?m)^if bashio::config\.true 'commission'; then
+(?: {4}[^
+]*
+)* {4}set -- "\$@" --commission --pairing-method="\$\{PAIRING_METHOD:-passkey\}"`, "selector dentro de commissioning")
+	requireMatch(t, run, `bashio::config 'pairing_method'`, "método de alta desde options")
 	requireMatch(t, run, `if bashio::config\.has_value 'token'; then`, "token opcional")
 	requireMatch(t, run, `(?m)^exec /usr/bin/hogpd "\$@"$`, "daemon supervisado en primer plano")
 

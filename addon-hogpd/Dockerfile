@@ -1,6 +1,6 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:3.20
 ARG GO_BUILD_IMAGE=golang:1.26-alpine
-ARG BUILD_VERSION=0.2.2
+ARG BUILD_VERSION=0.2.3
 # Supervisor usa esta carpeta (addon-hogpd/) como contexto de build, no la raiz
 # del repo, asi que el codigo Go no esta disponible por COPY local. Por eso el
 # builder clona el propio repo de GitHub en build-time y compila desde ahi.
@@ -39,8 +39,7 @@ LABEL \
   io.hass.arch="aarch64" \
   io.hass.type="addon" \
   io.hass.version="${BUILD_VERSION}"
-# Nota de version: 0.2.2 añade POST /commission/pin. El contrato de arranque
-# (s6 PID 1, --ha-addon) no cambia respecto a 0.2.1.
+# La versión 0.2.3 añade la opción de commissioning JustWorks.
 
 # Sin CMD/ENTRYPOINT propios: la imagen base de HA ya define
 # ENTRYPOINT ["/init"] (s6-overlay). Un CMD ["/init"] aqui duplicaba ese

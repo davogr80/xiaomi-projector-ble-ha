@@ -85,7 +85,7 @@ func TestStartCommissionRefusesExistingFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &daemon{}
-	if err := d.startCommission(time.Now().Add(time.Minute), path); err == nil {
+	if err := d.startCommission(time.Now().Add(time.Minute), path, ""); err == nil {
 		t.Fatal("pre-existing FIFO path must be refused")
 	}
 }
@@ -238,5 +238,85 @@ func TestSubmitPasskeyUnblocksRequestPasskey(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("SubmitPasskey did not unblock RequestPasskey")
+	}
+}
+
+func TestPairingCapability(t *testing.T) {
+	for method, want := range map[string]string{
+		"":               "KeyboardOnly",
+		pairingPasskey:   "KeyboardOnly",
+		pairingJustWorks: "NoInputNoOutput",
+	} {
+		got, err := pairingCapability(method)
+		if err != nil || got != want {
+			t.Errorf("method %q: capability=%q err=%v, want %q", method, got, err, want)
+		}
+	}
+	if _, err := pairingCapability("invalid"); err == nil {
+		t.Fatal("unknown pairing method must be rejected")
+	}
+}
+
+func TestCommissionAgentConfirmation(t *testing.T) {
+	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+	other := dbus.ObjectPath("/org/bluez/hci0/dev_11_22_33_44_55_66")
+	open := time.Now().Add(time.Minute)
+	for _, tc := range []struct {
+		name      string
+		justWorks bool
+		caller    dbus.ObjectPath
+		active    bool
+		until     time.Time
+		accept    bool
+	}{
+		{"passkey default", false, peer, true, open, false},
+		{"justworks matching peer", true, peer, true, open, true},
+		{"justworks foreign peer", true, other, true, open, false},
+		{"justworks expired", true, peer, true, time.Now().Add(-time.Second), false},
+		{"justworks closed", true, peer, false, open, false},
+		{"justworks missing deadline", true, peer, true, time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &daemon{commissioning: tc.active, commissionUntil: tc.until}
+			a := &commissionAgent{d: d, peer: peer, justWorks: tc.justWorks}
+			err := a.RequestConfirmation(tc.caller, 123456)
+			if tc.accept {
+				if err != nil {
+					t.Fatalf("confirmation failed: %v", err)
+				}
+				if got := commissionOutcome(d.commissioning, d.pairSeen, true, false, d.commissionUntil, time.Now()); got != "bonded" {
+					t.Fatalf("outcome=%q, want bonded", got)
+				}
+			} else if err == nil || err.Name != "org.bluez.Error.Rejected" {
+				t.Fatalf("confirmation returned %v, want Rejected", err)
+			}
+			if d.pairSeen != tc.accept {
+				t.Fatalf("pairSeen=%v, want %v", d.pairSeen, tc.accept)
+			}
+		})
+	}
+}
+
+func TestJustWorksRejectsOtherAgentMethods(t *testing.T) {
+	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+	path := filepath.Join(t.TempDir(), "pin")
+	if err := os.WriteFile(path, []byte("123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{commissioning: true, commissionUntil: time.Now().Add(time.Minute), passkeyFIFO: path}
+	a := &commissionAgent{d: d, peer: peer, justWorks: true}
+	_, passkeyErr := a.RequestPasskey(peer)
+	_, pinErr := a.RequestPinCode(peer)
+	for method, err := range map[string]*dbus.Error{
+		"RequestPasskey":       passkeyErr,
+		"RequestPinCode":       pinErr,
+		"DisplayPinCode":       a.DisplayPinCode(peer, "123456"),
+		"DisplayPasskey":       a.DisplayPasskey(peer, 123456, 0),
+		"RequestAuthorization": a.RequestAuthorization(peer),
+		"AuthorizeService":     a.AuthorizeService(peer, "1812"),
+	} {
+		if err == nil || err.Name != "org.bluez.Error.Rejected" {
+			t.Errorf("%s returned %v, want Rejected", method, err)
+		}
 	}
 }

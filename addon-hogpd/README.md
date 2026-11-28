@@ -40,17 +40,30 @@ privilegios amplios cuando se desactiva el modo de protección.
 | `token` | password | `""` | Si no está vacío, `/key` y `/quiet` exigen `X-Hogpd-Token` |
 | `commission` | bool | `false` | Abre ventana de alta explícita. **Nunca** borra vínculos |
 | `commission_window` | int(1,60) | `5` | Minutos de la ventana de alta |
+| `pairing_method` | `passkey` o `justworks` | `passkey` | Método de emparejamiento durante la ventana de alta |
 
-`--commission` solo se pasa si `commission` es `true`. Internamente el daemon
-sigue esperando el passkey en el FIFO `/run/hogpd-passkey.fifo`, pero desde
-2026-11-28 **no hace falta un shell dentro del contenedor para escribir ahí**:
-la API loopback expone `POST /commission/pin`, que entrega el PIN a esa misma
-espera. Es la única forma real de responder al emparejamiento desde fuera.
+En las opciones del add-on, activa `commission: true` y elige
+`pairing_method`. Con `commission: false` se ignora el método.
+
+- **`passkey` (predeterminado).** Es la opción más segura porque el código
+  que muestra el proyector autentica el emparejamiento. El agente BlueZ se
+  registra como `KeyboardOnly`. Envía los seis dígitos a
+  `POST /commission/pin` cuando el daemon los solicite. La API loopback
+  entrega el PIN al FIFO `/run/hogpd-passkey.fifo`.
+- **`justworks` (opcional).** El agente se registra como `NoInputNoOutput`
+  y acepta automáticamente `RequestConfirmation` para el peer configurado
+  mientras la ventana esté abierta. El vínculo queda **sin autenticar**.
+  Los límites de la aceptación son la MAC configurada y el tiempo de la
+  ventana. Un dispositivo que suplante esa MAC puede pasar el filtro.
+  El flujo de confirmación automática sigue pendiente de validación con
+  el proyector real.
+
+Para enviar el PIN en modo `passkey`:
 
 ```sh
-# En cuanto el log muestre HOGPD_PASSKEY_REQUIRED (ventana de 60s), desde
-# cualquier sitio con red del host (p. ej. un nodo exec/http-request de
-# Node-RED, que corre con host_network: true):
+# Cuando aparezca HOGPD_PASSKEY_REQUIRED, hay hasta 60 s para enviar el PIN,
+# dentro de la ventana de alta. Ejecuta la petición desde la red del host
+# (p. ej. desde Node-RED con host_network: true).
 curl -s -X POST http://127.0.0.1:8765/commission/pin \
   -H 'Content-Type: application/json' \
   -d '{"pin":"123456"}'
