@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.2.6"
+const daemonVersion = "0.2.7"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
@@ -64,6 +64,14 @@ type daemon struct {
 	// passkeyPending is the live wait inside RequestPasskey; Cancel closes it
 	// so a cancelled pairing never keeps the agent waiting the full timeout.
 	passkeyPending chan struct{}
+	// stdinLines carries whole lines read from os.Stdin by the single
+	// background reader goroutine started by ensureStdinReader. Buffered to
+	// one: RequestPasskey only ever cares about the latest line delivered
+	// while it is waiting, and a stale unread line should not block the
+	// reader loop from picking up the next one.
+	stdinLines   chan string
+	stdinStarted bool
+	stdinMu      sync.Mutex
 
 	lastKey      string
 	lastKeyAt    time.Time

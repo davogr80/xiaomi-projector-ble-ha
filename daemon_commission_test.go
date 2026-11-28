@@ -3,10 +3,12 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"golang.org/x/sys/unix"
 )
 
 func TestCommissioningAdvertisingWithoutBond(t *testing.T) {
@@ -75,6 +77,80 @@ func TestReadPasskeyFIFO(t *testing.T) {
 	}
 	if _, err := readPasskeyFIFO(path, 150*time.Millisecond); err == nil {
 		t.Fatal("empty passkey must time out")
+	}
+}
+
+// readPasskeyStdin accepts a six-digit line delivered by the background
+// stdin reader, mirroring how the Supervisor's app_stdin/addon_stdin service
+// would feed a passkey when there is no network path to the FIFO or the API.
+func TestReadPasskeyStdin(t *testing.T) {
+	d := &daemon{}
+	d.stdinLines = make(chan string, 1)
+	d.stdinStarted = true // skip the real os.Stdin goroutine for this test
+	d.stdinLines <- "012345\r\n"
+	n, err := d.readPasskeyStdin(time.Second, nil)
+	if err != nil || n != 12345 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+}
+
+func TestReadPasskeyStdinRejectsNonDigits(t *testing.T) {
+	d := &daemon{}
+	d.stdinLines = make(chan string, 1)
+	d.stdinStarted = true
+	d.stdinLines <- "12ab56"
+	if _, err := d.readPasskeyStdin(time.Second, nil); err == nil {
+		t.Fatal("non-numeric passkey must fail")
+	}
+}
+
+func TestReadPasskeyStdinTimesOutWithoutALine(t *testing.T) {
+	d := &daemon{}
+	d.stdinLines = make(chan string, 1)
+	d.stdinStarted = true
+	if _, err := d.readPasskeyStdin(150*time.Millisecond, nil); err == nil {
+		t.Fatal("no line delivered must time out")
+	}
+}
+
+func TestReadPasskeyStdinCancelled(t *testing.T) {
+	d := &daemon{}
+	d.stdinLines = make(chan string, 1)
+	d.stdinStarted = true
+	cancel := make(chan struct{})
+	close(cancel)
+	if _, err := d.readPasskeyStdin(time.Second, cancel); err == nil {
+		t.Fatal("cancelled wait must fail")
+	}
+}
+
+// stdinReaderLoop never blocks forever on a full channel: a line nobody is
+// waiting for is dropped so the loop keeps consuming the stream, and the
+// channel closes once the reader hits EOF.
+func TestStdinReaderLoopDropsUnreadLinesAndClosesOnEOF(t *testing.T) {
+	out := make(chan string) // unbuffered: nothing ever reads it
+	stdinReaderLoop(strings.NewReader("111111\n222222\n"), out)
+	if _, ok := <-out; ok {
+		t.Fatal("channel must be closed once the reader is exhausted")
+	}
+}
+
+// readPasskeyFIFOOrStdin returns whichever source delivers a valid passkey
+// first; the FIFO path is exercised elsewhere, so this only needs to prove
+// the stdin side can win the race on its own.
+func TestReadPasskeyFIFOOrStdinStdinWins(t *testing.T) {
+	dir := t.TempDir()
+	fifoPath := filepath.Join(dir, "pin") // never written to: stdin must win
+	d := &daemon{passkeyFIFO: fifoPath}
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.stdinLines = make(chan string, 1)
+	d.stdinStarted = true
+	d.stdinLines <- "654321"
+	n, err := d.readPasskeyFIFOOrStdin(time.Second, nil)
+	if err != nil || n != 654321 {
+		t.Fatalf("n=%d err=%v", n, err)
 	}
 }
 

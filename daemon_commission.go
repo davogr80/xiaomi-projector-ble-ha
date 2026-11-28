@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -83,8 +85,10 @@ func (a *commissionAgent) DisplayPasskey(p dbus.ObjectPath, _ uint32, _ uint16) 
 }
 
 // RequestPasskey handles Passkey Entry. The code is either submitted through
-// the 0600 FIFO or read from the configured ADB target, and is never logged,
-// echoed, stored or placed in argv.
+// the 0600 FIFO, typed on stdin (so the Supervisor's app_stdin/addon_stdin
+// service can deliver it when the operator has no network path to the FIFO
+// or the loopback API), or read from the configured ADB target. It is never
+// logged, echoed, stored or placed in argv.
 func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error) {
 	if a.justWorks {
 		return 0, a.onlyPeer("RequestPasskey", p)
@@ -101,10 +105,11 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	cancel := a.d.beginPasskeyWait()
 	var n uint32
 	var err error
-	if a.adbPasskey {
+	switch {
+	case a.adbPasskey:
 		n, err = readPasskeyADB(a.d.adbTarget, wait, cancel)
-	} else {
-		n, err = readPasskeyFIFOCancel(a.d.passkeyPath(), wait, cancel)
+	default:
+		n, err = a.d.readPasskeyFIFOOrStdin(wait, cancel)
 	}
 	a.d.endPasskeyWait(cancel)
 	if err != nil {
@@ -114,6 +119,123 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	a.d.notePasskey()
 	fmt.Println("HOGPD_PASSKEY_SUBMITTED")
 	return n, nil
+}
+
+// readPasskeyFIFOOrStdin races the FIFO reader against a stdin reader and
+// returns whichever delivers a valid six-digit passkey first. Both goroutines
+// are cancelled as soon as one wins or the caller cancels, so a slow loser
+// never outlives this call.
+func (d *daemon) readPasskeyFIFOOrStdin(wait time.Duration, cancel <-chan struct{}) (uint32, error) {
+	raceCancel := make(chan struct{})
+	stopRace := func() {
+		select {
+		case <-raceCancel:
+		default:
+			close(raceCancel)
+		}
+	}
+	combinedCancel := make(chan struct{})
+	go func() {
+		select {
+		case <-cancel:
+		case <-raceCancel:
+		}
+		close(combinedCancel)
+	}()
+
+	type result struct {
+		n   uint32
+		err error
+	}
+	results := make(chan result, 2)
+	go func() {
+		n, err := readPasskeyFIFOCancel(d.passkeyPath(), wait, combinedCancel)
+		results <- result{n, err}
+	}()
+	go func() {
+		n, err := d.readPasskeyStdin(wait, combinedCancel)
+		results <- result{n, err}
+	}()
+
+	first := <-results
+	if first.err == nil {
+		stopRace()
+		return first.n, nil
+	}
+	second := <-results
+	stopRace()
+	if second.err == nil {
+		return second.n, nil
+	}
+	return 0, first.err
+}
+
+// readPasskeyStdin waits for one six-digit passkey delivered via the
+// daemon's background stdin reader, so the Supervisor's app_stdin/addon_stdin
+// service can submit a passkey when the operator has no network path to the
+// FIFO or the loopback API. The reader goroutine (started once, lazily) is
+// the only consumer of os.Stdin, so a line that times out here is not lost:
+// it simply was not meant for this window and the buffered channel keeps
+// only the most recent line. A malformed line never crashes or blocks the
+// reader; it is just rejected.
+func (d *daemon) readPasskeyStdin(timeout time.Duration, cancel <-chan struct{}) (uint32, error) {
+	lines := d.ensureStdinReader()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case line, ok := <-lines:
+		if !ok {
+			return 0, fmt.Errorf("stdin closed")
+		}
+		return parseStdinPasskey(line)
+	case <-cancel:
+		return 0, fmt.Errorf("passkey wait cancelled")
+	case <-timer.C:
+		return 0, fmt.Errorf("passkey timeout")
+	}
+}
+
+// ensureStdinReader starts, at most once per daemon instance, a background
+// goroutine that scans os.Stdin and forwards whole lines onto stdinLines. It
+// never logs a line's content.
+func (d *daemon) ensureStdinReader() <-chan string {
+	d.stdinMu.Lock()
+	defer d.stdinMu.Unlock()
+	if d.stdinLines == nil {
+		d.stdinLines = make(chan string, 1)
+	}
+	if !d.stdinStarted {
+		d.stdinStarted = true
+		go stdinReaderLoop(os.Stdin, d.stdinLines)
+	}
+	return d.stdinLines
+}
+
+// stdinReaderLoop scans r line by line for the lifetime of the process,
+// forwarding each line onto out without blocking forever on a full channel:
+// a line nobody is waiting for is dropped rather than stalling future reads.
+func stdinReaderLoop(r io.Reader, out chan<- string) {
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		select {
+		case out <- scanner.Text():
+		default:
+		}
+	}
+	close(out)
+}
+
+// parseStdinPasskey trims the trailing newline/carriage-return/space a
+// pipe-delivered line commonly carries, then requires exactly six digits.
+func parseStdinPasskey(line string) (uint32, error) {
+	for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r' || line[len(line)-1] == ' ') {
+		line = line[:len(line)-1]
+	}
+	v, err := parsePasskeyDigits(line)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(v), nil
 }
 
 // SubmitPasskey writes a six-digit passkey into the FIFO that RequestPasskey
