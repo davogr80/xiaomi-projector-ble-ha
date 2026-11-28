@@ -61,8 +61,13 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	requireMatch(t, dockerfile, `(?m)^RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build`, "build arm64 en el builder")
 	requireMatch(t, dockerfile, `(?m)^COPY --from=builder /out/hogpd-local-pair /usr/bin/hogpd$`, "COPY del binario compilado")
 	requireMatch(t, dockerfile, `(?m)^COPY run\.sh /etc/services\.d/hogpd/run$`, "COPY de run.sh")
-	requireMatch(t, dockerfile, `(?m)^CMD \["/init"\]$`, "CMD s6-overlay")
 	requireMatch(t, dockerfile, `io\.hass\.version="`+regexp.QuoteMeta(daemonVersion)+`"`, "label de versión")
+	// La imagen base de HA ya define ENTRYPOINT ["/init"] (s6-overlay). Un
+	// CMD/ENTRYPOINT propio aqui pasaria "/init" como ARGUMENTO al /init
+	// real, y s6-overlay-suexec revienta con "can only run as pid 1".
+	if regexp.MustCompile(`(?m)^(CMD|ENTRYPOINT)\s`).MatchString(dockerfile) {
+		t.Fatal("Dockerfile no debe definir CMD/ENTRYPOINT propio: duplica el /init de la imagen base y rompe s6-overlay (can only run as pid 1)")
+	}
 
 	run := readRepoFile(t, "addon-hogpd/run.sh")
 	requireMatch(t, run, `--mode daemon`, "modo daemon")

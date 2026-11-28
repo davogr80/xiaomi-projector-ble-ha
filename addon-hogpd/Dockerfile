@@ -34,4 +34,7 @@ LABEL \
   io.hass.type="addon" \
   io.hass.version="0.2.0"
 
-CMD ["/init"]
+# Sin CMD/ENTRYPOINT propios: la imagen base de HA ya define
+# ENTRYPOINT ["/init"] (s6-overlay). Un CMD ["/init"] aqui duplicaba ese
+# ENTRYPOINT y pasaba "/init" como ARGUMENTO al propio /init, lo que hacia que
+# s6-overlay-suexec se ejecutara sin ser PID 1 ("can only run as pid 1").
