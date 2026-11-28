@@ -901,8 +901,12 @@ Linux/ARM64 y el stub no se compila en ese target.
 - El observador HCI reconoce el CID fijo **6 (SMP)** además del 4 (ATT). Solo
   cuentan los paquetes **recibidos** (`kind 5` = RX) del handle observado;
   los fragmentos de continuación (PB=01) y otros handles se ignoran. Se
-  cuentan `0x01` (Pairing Request) y `0x05` (Pairing Failed). La carga útil no
-  se registra: como mucho se emite `SMP direction=RX handle=… opcode=… NOMBRE`.
+  cuentan `0x01` (Pairing Request) y `0x05` (Pairing Failed). De la carga útil
+  solo se registran los parámetros públicos de negociación, nunca material de
+  clave: `SMP direction=RX handle=… opcode=0x01 PAIRING_REQUEST
+  io_cap=… oob=… auth_req=0x… bonding=… mitm=… sc=… key_size=…` y
+  `SMP direction=RX handle=… opcode=0x05 PAIRING_FAILED reason=0x…`. Un PDU
+  truncado no añade campos en vez de inventarlos.
 - `/state` añade `smp_failures` (acumulado desde el arranque, nunca se
   reinicia) y `peer_rebond_suspected` (bool): `true` si hay **≥2** eventos
   Pairing Request/Failed en los **últimos 60 s** y no ha habido `StartNotify`

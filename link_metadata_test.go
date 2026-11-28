@@ -85,6 +85,38 @@ func TestSubscriptionAttributeIndex(t *testing.T) {
 	}
 }
 
+// The SMP Pairing Request carries the peer's public negotiation parameters.
+// Without them the log cannot distinguish "the peer rejected our capability"
+// from "the peer accepted the exchange and gave up later", so the SMP line
+// must expose them. They are public negotiation fields, never key material.
+func TestSMPPairingRequestParameters(t *testing.T) {
+	const handle = 0x0040
+	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}, handle: handle, tracked: true}
+	mk := func(kind byte, data ...byte) []byte {
+		return append([]byte{kind, 0, 0, 0, byte(len(data)), 0}, data...)
+	}
+	// flags=0x2040 acl_len=11 l2cap_len=7 cid=6, then opcode 0x01 io_cap
+	// KeyboardOnly(2) oob 0 auth_req 0x2d (bonding|mitm|sc|keypress) key size
+	// 16, init/resp key distribution 0x07.
+	req := mk(5, 0x40, 0x20, 11, 0, 7, 0, 6, 0, 0x01, 0x02, 0x00, 0x2d, 0x10, 0x07, 0x07)
+	got := d.accept(req)
+	want := "SMP direction=RX handle=0x0040 opcode=0x01 PAIRING_REQUEST " +
+		"io_cap=KeyboardOnly oob=0 auth_req=0x2d bonding=1 mitm=1 sc=1 key_size=16"
+	if got != want {
+		t.Fatalf("pairing request metadata = %q, want %q", got, want)
+	}
+	// Pairing Failed only carries the reason: 0x05 Pairing Not Supported.
+	fail := mk(5, 0x40, 0x20, 6, 0, 2, 0, 6, 0, 0x05, 0x05)
+	if got, want := d.accept(fail), "SMP direction=RX handle=0x0040 opcode=0x05 PAIRING_FAILED reason=0x05"; got != want {
+		t.Fatalf("pairing failed metadata = %q, want %q", got, want)
+	}
+	// A truncated Pairing Request must not panic or invent fields.
+	short := mk(5, 0x40, 0x20, 6, 0, 2, 0, 6, 0, 0x01, 0x03)
+	if got, want := d.accept(short), "SMP direction=RX handle=0x0040 opcode=0x01 PAIRING_REQUEST"; got != want {
+		t.Fatalf("truncated request metadata = %q, want %q", got, want)
+	}
+}
+
 func TestSnapshotReturnsCoherentLinkState(t *testing.T) {
 	d := linkObserver{peer: [6]byte{6, 5, 4, 3, 2, 1}}
 	connect := []byte{3, 0, 0, 0, 20, 0, 0x3e, 19, 1, 0, 0x40, 0, 1, 0, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0}
