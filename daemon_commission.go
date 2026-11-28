@@ -596,20 +596,46 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	return nil
 }
 
+// reserveCommissionStart grants exactly one caller the right to open a window.
+// An expired window that the 1 s supervisor has not cleaned up yet is still an
+// active agent: refuse it without resetting state, agent or deadline.
+func (d *daemon) reserveCommissionStart(now time.Time) *apiError {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.commissionStarting {
+		return notReady("commissioning_starting")
+	}
+	if d.commissioning {
+		if now.Before(d.commissionUntil) {
+			return notReady("commissioning_active")
+		}
+		return notReady("commissioning_expired_pending_cleanup")
+	}
+	d.commissionStarting = true
+	return nil
+}
+
+func (d *daemon) releaseCommissionStart() {
+	d.mu.Lock()
+	d.commissionStarting = false
+	d.mu.Unlock()
+}
+
 // StartCommission implements the hot API route using the same window machinery
 // as the startup flags: one agent, one bounded Pairable window, no bond writes.
-// A window already in progress is never replaced.
+// The reservation is released on both success and failure; a failed start has
+// already been rolled back by abortCommission.
 func (d *daemon) StartCommission(method string, window time.Duration) *apiError {
 	if err := validatePairingSettings(method, d.adbTarget); err != nil {
 		return &apiError{Status: 400, Code: "invalid_pairing_method", Reason: adbSanitize(err.Error())}
 	}
+	if err := d.reserveCommissionStart(time.Now()); err != nil {
+		return err
+	}
+	defer d.releaseCommissionStart()
 	d.mu.Lock()
-	active := d.commissioning && time.Now().Before(d.commissionUntil)
 	fifo := d.passkeyFIFOPath
 	d.mu.Unlock()
-	if active {
-		return notReady("commissioning_active")
-	}
 	if err := d.startCommission(time.Now().Add(window), fifo, method); err != nil {
 		return &apiError{Status: 500, Code: "commission_start_failed", Reason: adbSanitize(err.Error())}
 	}

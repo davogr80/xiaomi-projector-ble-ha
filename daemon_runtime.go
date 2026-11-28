@@ -51,13 +51,17 @@ type daemon struct {
 
 	// Explicit commissioning window. Only the configured peer can use it; the
 	// window ends on the first successful pairing or on deadline.
-	commissioning   bool
-	commissionUntil time.Time
-	passkeyFIFO     string
-	passkeyFIFOPath string
-	adbTarget       string
-	pairSeen        bool
-	pairableChanged bool
+	commissioning bool
+	// commissionStarting reserves the right to open a window. It is held across
+	// reserveCommissionStart/startCommission so concurrent POSTs cannot both
+	// register the same Agent1 path; it is never a substitute for commissioning.
+	commissionStarting bool
+	commissionUntil    time.Time
+	passkeyFIFO        string
+	passkeyFIFOPath    string
+	adbTarget          string
+	pairSeen           bool
+	pairableChanged    bool
 	// bondedAtStart is the peer's bond state when the window opened. A bond
 	// that already existed is NOT evidence that this pairing attempt finished,
 	// so commissionCheck only closes on a bond this window actually created.

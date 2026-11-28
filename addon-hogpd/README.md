@@ -124,7 +124,9 @@ Consulta el [contrato de la API del Supervisor](https://contributors.home-assist
 sin cambiar opciones en Supervisor ni reiniciar el contenedor. Reutiliza el
 mismo `startCommission` que las opciones de arranque: registra el agente
 seleccionado, hace `Pairable` solo durante la ventana y nunca toca el vínculo
-existente. Si ya hay una ventana activa responde `409` y no la pisa.
+existente. Si ya hay una ventana activa responde `409` y no la pisa; lo mismo
+ocurre si otra petición está abriendo la ventana o si la anterior expiró pero
+el supervisor aún no la limpió (en ese caso no se toca el agente ni el vínculo).
 
 ```sh
 curl -s -X POST http://127.0.0.1:8765/commission/start \
