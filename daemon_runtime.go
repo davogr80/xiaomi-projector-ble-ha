@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.2.4"
+const daemonVersion = "0.2.5"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
@@ -20,6 +20,7 @@ type daemonOptions struct {
 	CommissionBy  time.Duration
 	PairingMethod string
 	PasskeyFIFO   string
+	ADBTarget     string
 }
 
 type daemon struct {
@@ -53,6 +54,7 @@ type daemon struct {
 	commissioning   bool
 	commissionUntil time.Time
 	passkeyFIFO     string
+	adbTarget       string
 	pairSeen        bool
 	pairableChanged bool
 	// bondedAtStart is the peer's bond state when the window opened. A bond

@@ -33,8 +33,9 @@ func main() {
 	layoutFile := flag.String("layout-file", "", "registrar y comparar la huella de handles GATT entre arranques")
 	commission := flag.Bool("commission", false, "ventana explícita de alta para el peer configurado; no borra vínculos")
 	commissionBy := flag.Duration("commission-window", 5*time.Minute, "duración máxima de la ventana de alta")
-	pairingMethod := flag.String("pairing-method", pairingPasskey, "método de alta con --commission: passkey o justworks")
+	pairingMethod := flag.String("pairing-method", pairingPasskey, "método de alta con --commission: passkey, justworks o adb")
 	passkeyFIFO := flag.String("passkey-fifo", "/run/hogpd-passkey.fifo", "FIFO 0600 para introducir el passkey sin argv ni logs")
+	adbTarget := flag.String("adb-target", "", "destino ADB IPv4 privado host:puerto para pairing-method=adb")
 	flag.Parse()
 	// Deja que el adaptador termine transiciones previas (p. ej. parada de
 	// publicidad de un ensayo anterior) antes de tocar el controlador.
@@ -49,7 +50,7 @@ func main() {
 		os.Exit(2)
 	}
 	if *commission && *mode == "daemon" {
-		if _, err := pairingCapability(*pairingMethod); err != nil {
+		if err := validatePairingSettings(*pairingMethod, *adbTarget); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
@@ -112,7 +113,7 @@ func main() {
 	if *mode == "daemon" {
 		runDaemon(c, peer, address, daemonOptions{
 			APIAddr: *apiAddr, ExtraGATT: *hogpExtra, LayoutFile: *layoutFile,
-			Commission: *commission, CommissionBy: *commissionBy, PasskeyFIFO: *passkeyFIFO, PairingMethod: *pairingMethod,
+			Commission: *commission, CommissionBy: *commissionBy, PasskeyFIFO: *passkeyFIFO, PairingMethod: *pairingMethod, ADBTarget: *adbTarget,
 		})
 		return
 	}

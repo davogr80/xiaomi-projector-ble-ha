@@ -1,6 +1,6 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:3.20
 ARG GO_BUILD_IMAGE=golang:1.26-alpine
-ARG BUILD_VERSION=0.2.4
+ARG BUILD_VERSION=0.2.5
 # Supervisor usa esta carpeta (addon-hogpd/) como contexto de build, no la raiz
 # del repo, asi que el codigo Go no esta disponible por COPY local. Por eso el
 # builder clona el propio repo de GitHub en build-time y compila desde ahi.
@@ -25,6 +25,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -buil
 # --- imagen final del add-on ---
 FROM ${BUILD_FROM}
 ARG BUILD_VERSION
+RUN apk add --no-cache android-tools
 
 ENV DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 
@@ -39,7 +40,7 @@ LABEL \
   io.hass.arch="aarch64" \
   io.hass.type="addon" \
   io.hass.version="${BUILD_VERSION}"
-# La versión 0.2.4 añade el estado MGMT de retirada de anuncios y la guarda fail-closed en HA.
+# La versión 0.2.5 añade pairing autenticado automático por ADB/UIAutomator; sin validación en hardware.
 
 # Sin CMD/ENTRYPOINT propios: la imagen base de HA ya define
 # ENTRYPOINT ["/init"] (s6-overlay). Un CMD ["/init"] aqui duplicaba ese

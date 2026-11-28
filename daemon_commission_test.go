@@ -245,6 +245,7 @@ func TestPairingCapability(t *testing.T) {
 	for method, want := range map[string]string{
 		"":               "KeyboardOnly",
 		pairingPasskey:   "KeyboardOnly",
+		pairingADB:       "KeyboardOnly",
 		pairingJustWorks: "NoInputNoOutput",
 	} {
 		got, err := pairingCapability(method)
@@ -297,6 +298,58 @@ func TestCommissionAgentConfirmation(t *testing.T) {
 	}
 }
 
+func TestCommissionAgentAuthorization(t *testing.T) {
+	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+	other := dbus.ObjectPath("/org/bluez/hci0/dev_11_22_33_44_55_66")
+	open := time.Now().Add(time.Minute)
+	for _, tc := range []struct {
+		name      string
+		justWorks bool
+		caller    dbus.ObjectPath
+		active    bool
+		until     time.Time
+		accept    bool
+	}{
+		{"passkey default", false, peer, true, open, false},
+		{"justworks matching peer", true, peer, true, open, true},
+		{"justworks foreign peer", true, other, true, open, false},
+		{"justworks expired", true, peer, true, time.Now().Add(-time.Second), false},
+		{"justworks closed", true, peer, false, open, false},
+		{"justworks missing deadline", true, peer, true, time.Time{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &daemon{commissioning: tc.active, commissionUntil: tc.until}
+			a := &commissionAgent{d: d, peer: peer, justWorks: tc.justWorks}
+			err := a.RequestAuthorization(tc.caller)
+			if tc.accept {
+				if err != nil {
+					t.Fatalf("authorization failed: %v", err)
+				}
+				if got := commissionOutcome(d.commissioning, d.pairSeen, true, false, d.commissionUntil, time.Now()); got != "bonded" {
+					t.Fatalf("outcome=%q, want bonded", got)
+				}
+			} else if err == nil || err.Name != "org.bluez.Error.Rejected" {
+				t.Fatalf("authorization returned %v, want Rejected", err)
+			}
+			if d.pairSeen != tc.accept {
+				t.Fatalf("pairSeen=%v, want %v", d.pairSeen, tc.accept)
+			}
+		})
+	}
+}
+
+func TestCommissionAgentAuthorizationRejectsADBMode(t *testing.T) {
+	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
+	d := &daemon{commissioning: true, commissionUntil: time.Now().Add(time.Minute)}
+	a := &commissionAgent{d: d, peer: peer, adbPasskey: true}
+	if err := a.RequestAuthorization(peer); err == nil || err.Name != "org.bluez.Error.Rejected" {
+		t.Fatalf("ADB authorization returned %v, want Rejected", err)
+	}
+	if d.pairSeen {
+		t.Fatal("ADB mode must not accept an unauthenticated authorization")
+	}
+}
+
 func TestJustWorksRejectsOtherAgentMethods(t *testing.T) {
 	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")
 	path := filepath.Join(t.TempDir(), "pin")
@@ -308,12 +361,11 @@ func TestJustWorksRejectsOtherAgentMethods(t *testing.T) {
 	_, passkeyErr := a.RequestPasskey(peer)
 	_, pinErr := a.RequestPinCode(peer)
 	for method, err := range map[string]*dbus.Error{
-		"RequestPasskey":       passkeyErr,
-		"RequestPinCode":       pinErr,
-		"DisplayPinCode":       a.DisplayPinCode(peer, "123456"),
-		"DisplayPasskey":       a.DisplayPasskey(peer, 123456, 0),
-		"RequestAuthorization": a.RequestAuthorization(peer),
-		"AuthorizeService":     a.AuthorizeService(peer, "1812"),
+		"RequestPasskey":   passkeyErr,
+		"RequestPinCode":   pinErr,
+		"DisplayPinCode":   a.DisplayPinCode(peer, "123456"),
+		"DisplayPasskey":   a.DisplayPasskey(peer, 123456, 0),
+		"AuthorizeService": a.AuthorizeService(peer, "1812"),
 	} {
 		if err == nil || err.Name != "org.bluez.Error.Rejected" {
 			t.Errorf("%s returned %v, want Rejected", method, err)
