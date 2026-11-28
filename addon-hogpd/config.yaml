@@ -18,6 +18,14 @@ stdin: true
 privileged:
   - NET_ADMIN
   - NET_RAW
+# Estas opciones son la configuración de arranque. POST /commission/start abre
+# ventanas nuevas en caliente, pero NO modifica estos valores en Supervisor:
+# - commission_window está en MINUTOS (1..60); el endpoint usa window_seconds
+#   en SEGUNDOS (1..3600, 300 por defecto) solo para esa ventana.
+# - pairing_method se puede elegir por petición (passkey|justworks|adb), pero
+#   adb necesita adb_target configurado aquí al arrancar: el endpoint no cambia
+#   el destino ADB del proceso.
+# - token protege también /commission/start, igual que /key y /commission/pin.
 options:
   peer: ""
   api: "127.0.0.1:8765"

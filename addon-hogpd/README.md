@@ -37,11 +37,11 @@ privilegios amplios cuando se desactiva el modo de protección.
 |---|---|---|---|
 | `peer` | str | `""` | MAC del proyector (`XIAOMI_BLE_PEER`). Obligatoria; sin ella el add-on no arranca |
 | `api` | str | `127.0.0.1:8765` | Dirección loopback de la API; el daemon rechaza cualquier otra |
-| `token` | password | `""` | Si no está vacío, `/key` y `/quiet` exigen `X-Hogpd-Token` |
+| `token` | password | `""` | Si no está vacío, `/key`, `/quiet`, `/commission/pin` y `/commission/start` exigen `X-Hogpd-Token` |
 | `commission` | bool | `false` | Abre ventana de alta explícita. **Nunca** borra vínculos |
-| `commission_window` | int(1,60) | `5` | Minutos de la ventana de alta |
-| `pairing_method` | `passkey`, `justworks` o `adb` | `passkey` | Método de emparejamiento durante la ventana de alta |
-| `adb_target` | str | `""` | IPv4 privada y puerto ADB, obligatorios solo con `pairing_method: adb` |
+| `commission_window` | int(1,60) | `5` | Minutos de la ventana de arranque; `/commission/start` usa `window_seconds` (1..3600) |
+| `pairing_method` | `passkey`, `justworks` o `adb` | `passkey` | Método inicial; `/commission/start` puede elegirlo por petición |
+| `adb_target` | str | `""` | IPv4 privada y puerto ADB, obligatorios con `pairing_method: adb`; el endpoint no lo cambia |
 
 En las opciones del add-on, activa `commission: true` y elige
 `pairing_method`. Con `commission: false` se ignora el método.
@@ -135,7 +135,10 @@ curl -s -X POST http://127.0.0.1:8765/commission/start \
 `pairing_method` es obligatorio y solo admite `passkey`, `justworks` o `adb`.
 `window_seconds` es opcional: por defecto 300 s (los 5 min de
 `commission_window`) y como máximo 3600 s (el límite `int(1,60)` minutos del
-schema). Devuelve `{"ok":true}`; el propio `HOGPD_COMMISSIONING_WINDOW` del
+schema). El campo `commission_window` sigue en **minutos** y solo fija la
+ventana de arranque: esta petición no modifica las opciones de Supervisor.
+Tampoco cambia `adb_target`: el modo `adb` usa el destino configurado al
+arrancar. Devuelve `{"ok":true}`; el propio `HOGPD_COMMISSIONING_WINDOW` del
 daemon confirma la ventana abierta. Como `/key`, `/quiet` y `/commission/pin`,
 exige `X-Hogpd-Token` cuando `token` está configurado.
 
