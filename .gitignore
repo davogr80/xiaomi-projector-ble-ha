@@ -10,3 +10,4 @@ __pycache__/
 *.key
 *.pub
 .DS_Store
+/addon-hogpd/hogpd-local-pair

@@ -957,8 +957,10 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
 git diff --check                             -> limpio
 ```
 
-Binario de producción de esta ronda (provisional, **no desplegado**): SHA-256
-`53fa0d62a4227ce022ff9155b9c9e467ce1fb4f6045ecc9c6b97bec822dee268`.
+Binario de producción de esta ronda (provisional, **no desplegado**): ELF64
+aarch64 estático, 11 016 255 bytes, SHA-256
+`33405266703cbd988657977ef9d6feba2180ecb0a3899a8f99fc71aaf46a4b83`. Es el
+mismo binario que empaqueta el esqueleto de add-on de §7.11 (`cmp` idéntico).
 
 Tests nuevos, todos sin hardware:
 
@@ -1014,6 +1016,93 @@ Siguen **sin implementar** (requieren hardware o decisión de producto):
 propuesta 2 de Codex (integración real de HA/add-on más allá del esqueleto) y
 S2/S3/S4 (re-alta acotada, recuperación automática y demás cambios de
 emparejamiento). El add-on de §7.11 es un esqueleto sin probar.
+
+## 7.11 Esqueleto del add-on de HA (`addon-hogpd/`, Camino A de Codex) — SIN PROBAR
+
+**Estado: esqueleto creado y verificado solo offline. La imagen no se ha
+construido (el Mac no tiene Docker) y el add-on no se ha instalado en HAOS. Nada
+de esta sección está validado contra hardware.** No se abrió SSH al host.
+
+Se eligió el directorio **`addon-hogpd/`** y se añadió `repository.yaml` en la
+raíz del repo para que la carpeta pueda registrarse como repositorio local de
+add-ons.
+
+### 7.11.1 Contenido
+
+- `addon-hogpd/config.yaml`: nombre, `slug: hogpd`, `version: 0.2.0` (idéntica a
+  `daemonVersion`; debe ser semver válido para HA), `arch: [aarch64]`,
+  `startup: services`, `boot: auto`, `init: true` (s6-overlay), y las tres
+  claves del Camino A: `host_network: true`, `host_dbus: true`,
+  `full_access: true`. Opciones mínimas: `peer` (MAC, obligatoria de facto),
+  `api` (`127.0.0.1:8765`), `token` (password), `commission` (false) y
+  `commission_window` (1..60 min, 5 por defecto).
+- `addon-hogpd/Dockerfile`: parte de `ghcr.io/home-assistant/aarch64-base:3.20`,
+  **no compila Go** (la base no lo trae): copia el binario ya compilado
+  `hogpd-local-pair` a `/usr/bin/hogpd` y `run.sh` a
+  `/etc/services.d/hogpd/run`. `CMD ["/init"]`.
+- `addon-hogpd/run.sh`: lee las opciones con `bashio`, exporta
+  `XIAOMI_BLE_PEER`/`HOGPD_TOKEN`, arranca
+  `hogpd --mode daemon --api …` y **solo** añade `--commission
+  --commission-window …` si `commission` es `true`. La ventana de alta sigue
+  siendo explícita; nunca borra vínculos.
+- `addon-hogpd/build.sh`: compila con el mismo comando de §5 y copia el ELF a
+  `addon-hogpd/hogpd-local-pair` (ignorado por git), que es lo que espera el
+  contexto de build del add-on.
+- `addon-hogpd/README.md`: qué es, estado real, opciones, construcción,
+  instalación manual como repositorio local y el **Paso 0**.
+
+### 7.11.2 Verificación offline ejecutada
+
+```
+python3 -c "yaml.safe_load(...)"   -> config.yaml y repository.yaml válidos
+sh -n addon-hogpd/run.sh ; bash -n addon-hogpd/run.sh ; sh -n addon-hogpd/build.sh
+                                   -> sintaxis OK
+go test -race -run Addon ./...     -> 3 tests OK (addon_test.go)
+./addon-hogpd/build.sh             -> staged addon-hogpd/hogpd-local-pair
+cmp .build/hogp-local-pair addon-hogpd/hogpd-local-pair
+                                   -> idénticos, sha256 33405266…4a4b83
+file addon-hogpd/hogpd-local-pair  -> ELF 64-bit ARM aarch64, estático
+```
+
+`addon_test.go` fija por test que la versión del add-on y el label
+`io.hass.version` coinciden con `daemonVersion`, que `arch` es `aarch64`, que
+`host_network`/`host_dbus`/`full_access`/`init`/`startup` tienen los valores
+esperados, que `commission` está a `false` por defecto, que `run.sh` no activa
+`--commission` fuera del condicional y que `build.sh` usa el mismo comando y
+artefacto que §5.
+
+**No verificado:** `docker build` (no hay Docker en el Mac), arranque del
+contenedor, `--check-host` dentro del contenedor, instalación en HAOS y
+comportamiento del daemon como add-on. Queda pendiente del build real mañana
+junto al host.
+
+### 7.11.3 Paso 0 (primero de mañana, antes de cualquier otra prueba)
+
+Dentro del contenedor del add-on:
+
+```sh
+docker exec addon_local_hogpd /usr/bin/hogpd --check-host
+# Debe imprimir HOST_MGMT_OK
+```
+
+Si imprime `HOST_REQUIRED`, el contenedor no ve `/proc/1/comm` como `systemd` y
+el Camino A no sirve tal cual (habría que revisar el criterio de `--check-host`
+o el modo de despliegue). Sin MGMT no hay anuncio: **no seguir** con el resto.
+
+### 7.11.4 Riesgos y dudas explícitas
+
+- La etiqueta `ghcr.io/home-assistant/aarch64-base:3.20` no se ha comprobado
+  contra la versión de HAOS del host; si el build falla, es lo primero a
+  ajustar.
+- `full_access: true` + `host_dbus: true` dan privilegios amplios. Aceptable
+  para una prueba controlada, no para producción sin revisión.
+- El builder de add-ons usa la carpeta como contexto: si
+  `addon-hogpd/hogpd-local-pair` no existe, el `COPY` falla. Es intencionado.
+- La ventana `--commission` dentro del add-on no tiene un camino cómodo para
+  introducir el PIN (FIFO dentro del contenedor); por eso queda desactivada por
+  defecto y su operación sigue pendiente.
+- El add-on no arregla la causa raíz de §7.9 (Android pierde el bond tras un
+  reinicio real): es transporte y empaquetado.
 
 ## 8. Integración HA: fase separada
 
