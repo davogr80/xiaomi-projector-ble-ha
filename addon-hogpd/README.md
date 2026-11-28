@@ -70,15 +70,20 @@ Consulta el [contrato de la API del Supervisor](https://contributors.home-assist
   que muestra el proyector autentica el emparejamiento. El agente BlueZ se
   registra como `KeyboardOnly`. Envía los seis dígitos a
   `POST /commission/pin` cuando el daemon los solicite. La API loopback
-  entrega el PIN al FIFO `/run/hogpd-passkey.fifo`.
+  entrega el PIN al FIFO `/run/hogpd-passkey.fifo`. Revisado por código, pero
+  **requiere un operador presente en cada reconexión** para leer la pantalla y
+  entregar el código; no es un alta desatendida.
 - **`justworks` (opcional).** El agente se registra como `NoInputNoOutput`
   y acepta automáticamente `RequestAuthorization` o `RequestConfirmation` de
   BlueZ, solo para el peer configurado mientras la ventana esté abierta.
   El vínculo queda **sin autenticar**.
   Los límites de la aceptación son la MAC configurada y el tiempo de la
   ventana. Un dispositivo que suplante esa MAC puede pasar el filtro.
-  La aceptación automática por autorización/confirmación sigue pendiente de
-  validación con el proyector real.
+  La aceptación automática por autorización/confirmación **nunca se ha probado
+  contra hardware real**: el método está implementado y cubierto por código,
+  pero no hay evidencia de campo. Además, la selección efectiva del método SMP
+  (JustWorks frente a Passkey) la deciden BlueZ y Android según sus IO
+  capabilities; registrar `NoInputNoOutput` no fuerza por sí solo JustWorks.
 - **`adb` (passkey autenticado y automático).** Conserva `KeyboardOnly` y el
   emparejamiento autenticado: durante `RequestPasskey`, el daemon conecta al
   `adb_target` configurado y, en cada intento, ejecuta en el proyector
@@ -107,8 +112,32 @@ Consulta el [contrato de la API del Supervisor](https://contributors.home-assist
   fija `HOME=/data`) con permisos restringidos y persiste entre reinicios.
   Si aún no confía en esa clave, Android puede exigir una autorización única
   en pantalla antes del alta; por tanto, no se puede prometer cero intervención
-  inicial. La ruta ADB sigue sin probarse con el hardware real; la extracción
-  por fichero es la misma que funcionó por `androidtv.adb_command` el 27-11.
+  inicial. La ruta ADB **sí quedó validada en producción el 28-11**: el daemon
+  leyó el PIN de la pantalla del proyector y completó el alta automática.
+  Si la sesión ADB queda en `device offline`, ejecuta `adb disconnect` y
+  `adb connect` sobre el mismo destino antes de reintentar; y mientras anuncia
+  sin enlace abre «Añadir mando» para que Android arranque su escaneo activo.
+
+### Abrir una ventana en caliente
+
+`POST /commission/start` abre una ventana nueva **en el proceso ya arrancado**,
+sin cambiar opciones en Supervisor ni reiniciar el contenedor. Reutiliza el
+mismo `startCommission` que las opciones de arranque: registra el agente
+seleccionado, hace `Pairable` solo durante la ventana y nunca toca el vínculo
+existente. Si ya hay una ventana activa responde `409` y no la pisa.
+
+```sh
+curl -s -X POST http://127.0.0.1:8765/commission/start \
+  -H 'Content-Type: application/json' \
+  -d '{"pairing_method":"adb","window_seconds":300}'
+```
+
+`pairing_method` es obligatorio y solo admite `passkey`, `justworks` o `adb`.
+`window_seconds` es opcional: por defecto 300 s (los 5 min de
+`commission_window`) y como máximo 3600 s (el límite `int(1,60)` minutos del
+schema). Devuelve `{"ok":true}`; el propio `HOGPD_COMMISSIONING_WINDOW` del
+daemon confirma la ventana abierta. Como `/key`, `/quiet` y `/commission/pin`,
+exige `X-Hogpd-Token` cuando `token` está configurado.
 
 Para enviar el PIN en modo `passkey`:
 

@@ -596,6 +596,26 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	return nil
 }
 
+// StartCommission implements the hot API route using the same window machinery
+// as the startup flags: one agent, one bounded Pairable window, no bond writes.
+// A window already in progress is never replaced.
+func (d *daemon) StartCommission(method string, window time.Duration) *apiError {
+	if err := validatePairingSettings(method, d.adbTarget); err != nil {
+		return &apiError{Status: 400, Code: "invalid_pairing_method", Reason: adbSanitize(err.Error())}
+	}
+	d.mu.Lock()
+	active := d.commissioning && time.Now().Before(d.commissionUntil)
+	fifo := d.passkeyFIFOPath
+	d.mu.Unlock()
+	if active {
+		return notReady("commissioning_active")
+	}
+	if err := d.startCommission(time.Now().Add(window), fifo, method); err != nil {
+		return &apiError{Status: 500, Code: "commission_start_failed", Reason: adbSanitize(err.Error())}
+	}
+	return nil
+}
+
 func (d *daemon) setPairable(want bool) error {
 	adapter := d.c.Object("org.bluez", "/org/bluez/hci0")
 	var current bool

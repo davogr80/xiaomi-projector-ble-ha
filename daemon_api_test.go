@@ -12,16 +12,20 @@ import (
 )
 
 type fakeControl struct {
-	status     daemonStatus
-	result     keyResult
-	err        *apiError
-	lastKey    string
-	calls      int
-	quiet      int
-	quietCalls int
-	pinErr     *apiError
-	lastPin    string
-	pinCalls   int
+	status      daemonStatus
+	result      keyResult
+	err         *apiError
+	lastKey     string
+	calls       int
+	quiet       int
+	quietCalls  int
+	pinErr      *apiError
+	lastPin     string
+	pinCalls    int
+	startErr    *apiError
+	startCalls  int
+	startMethod string
+	startWindow time.Duration
 }
 
 func (f *fakeControl) Status() daemonStatus { return f.status }
@@ -45,6 +49,13 @@ func (f *fakeControl) SubmitPasskey(pin string) *apiError {
 	f.pinCalls++
 	f.lastPin = pin
 	return f.pinErr
+}
+
+func (f *fakeControl) StartCommission(method string, window time.Duration) *apiError {
+	f.startCalls++
+	f.startMethod = method
+	f.startWindow = window
+	return f.startErr
 }
 
 func do(t *testing.T, h http.Handler, method, path, ctype, body string) (*http.Response, map[string]interface{}) {

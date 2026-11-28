@@ -50,6 +50,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 	d := &daemon{
 		c: c, peer: peer, root: "/hogpd", ch: "/hogpd/hid/report",
 		nodes: hidProfileNodes(opts.ExtraGATT), obs: liveLink, adbTarget: opts.ADBTarget,
+		passkeyFIFOPath: opts.PasskeyFIFO,
 	}
 	d.report = &arrowReport{
 		onStart: func() {

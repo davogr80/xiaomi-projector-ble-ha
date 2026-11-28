@@ -1,5 +1,7 @@
 package main
 
+import "time"
+
 // Block reasons are stable, machine-readable strings exposed by GET /state and
 // in error bodies. They never imply that a new bond was attempted.
 const (
@@ -154,6 +156,9 @@ type daemonControl interface {
 	// answer the agent from outside the container: the FIFO itself has no
 	// shell to write into from a stock HA add-on.
 	SubmitPasskey(pin string) *apiError
+	// StartCommission opens a fresh, time-bounded pairing window in the
+	// running process; the control rejects it when a window is already active.
+	StartCommission(method string, window time.Duration) *apiError
 }
 
 const (

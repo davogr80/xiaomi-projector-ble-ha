@@ -54,6 +54,7 @@ type daemon struct {
 	commissioning   bool
 	commissionUntil time.Time
 	passkeyFIFO     string
+	passkeyFIFOPath string
 	adbTarget       string
 	pairSeen        bool
 	pairableChanged bool
