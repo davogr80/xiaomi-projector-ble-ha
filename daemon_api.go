@@ -70,6 +70,30 @@ func newAPIHandler(ctrl daemonControl, token string) http.Handler {
 		left := ctrl.QuietFor(seconds)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "quiet_seconds": left})
 	})
+	mux.HandleFunc("/commission/pin", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeAPIError(w, &apiError{Status: 405, Code: "method_not_allowed"})
+			return
+		}
+		if !hasJSONContentType(r.Header.Get("Content-Type")) {
+			writeAPIError(w, &apiError{Status: 415, Code: "unsupported_media_type"})
+			return
+		}
+		if token != "" && r.Header.Get("X-Hogpd-Token") != token {
+			writeAPIError(w, &apiError{Status: 401, Code: "unauthorized"})
+			return
+		}
+		pin, err := decodePinRequest(r.Body)
+		if err != nil {
+			writeAPIError(w, err)
+			return
+		}
+		if apiErr := ctrl.SubmitPasskey(pin); apiErr != nil {
+			writeAPIError(w, apiErr)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, &apiError{Status: 404, Code: "not_found"})
 	})
@@ -115,6 +139,35 @@ func decodeKeyRequest(body io.Reader) (string, *apiError) {
 		return "", &apiError{Status: 400, Code: "unknown_key"}
 	}
 	return req.Name, nil
+}
+
+// decodePinRequest accepts exactly {"pin":"123456"}: six ASCII digits, no
+// trimming or repair, same contract as parsePasskeyDigits.
+func decodePinRequest(body io.Reader) (string, *apiError) {
+	limited := io.LimitReader(body, maxRequestBody+1)
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return "", &apiError{Status: 400, Code: "bad_request"}
+	}
+	if len(data) > maxRequestBody {
+		return "", &apiError{Status: 413, Code: "request_too_large"}
+	}
+	var req struct {
+		Pin string `json:"pin"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		return "", &apiError{Status: 400, Code: "bad_json"}
+	}
+	var extra interface{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return "", &apiError{Status: 400, Code: "trailing_data"}
+	}
+	if req.Pin == "" {
+		return "", &apiError{Status: 400, Code: "missing_pin"}
+	}
+	return req.Pin, nil
 }
 
 // decodeQuietRequest accepts an empty body (default window) or exactly

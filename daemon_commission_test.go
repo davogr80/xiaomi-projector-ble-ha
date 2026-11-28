@@ -177,3 +177,66 @@ func TestCancelAbortsPendingPasskey(t *testing.T) {
 		t.Fatal("pending passkey wait must be cleared")
 	}
 }
+
+// SubmitPasskey is the only way the HTTP API (and therefore anything outside
+// the container) can answer a RequestPasskey: the add-on has no shell to
+// `echo` into the FIFO by hand. It must reject bad input and absent windows
+// without ever touching the filesystem, and it must actually unblock a live
+// RequestPasskey wait when one is pending.
+func TestSubmitPasskeyRejectsWithoutPendingWindow(t *testing.T) {
+	d := &daemon{}
+	if err := d.SubmitPasskey("123456"); err == nil || err.Code != "no_passkey_pending" {
+		t.Fatalf("err=%v, quiero no_passkey_pending", err)
+	}
+}
+
+func TestSubmitPasskeyRejectsNonSixDigits(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pin")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{commissioning: true, passkeyFIFO: path, passkeyPending: make(chan struct{})}
+	for _, bad := range []string{"", "12345", "1234567", "12a456"} {
+		if err := d.SubmitPasskey(bad); err == nil || err.Code != "invalid_passkey" {
+			t.Fatalf("pin=%q err=%v, quiero invalid_passkey", bad, err)
+		}
+	}
+}
+
+// End to end: RequestPasskey is blocked reading the FIFO exactly as BlueZ
+// would leave it, and SubmitPasskey (the HTTP path) delivers the code that
+// unblocks it, same as a manual `echo 123456 > fifo` would.
+func TestSubmitPasskeyUnblocksRequestPasskey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pin")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{passkeyFIFO: path, commissioning: true, commissionUntil: time.Now().Add(time.Minute)}
+	a := &commissionAgent{d: d, peer: dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF")}
+	type result struct {
+		n   uint32
+		err *dbus.Error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := a.RequestPasskey(a.peer)
+		done <- result{n, err}
+	}()
+	// Give RequestPasskey time to register the pending wait and open the
+	// FIFO for reading before SubmitPasskey opens it for writing.
+	time.Sleep(150 * time.Millisecond)
+	if err := d.SubmitPasskey("654321"); err != nil {
+		t.Fatalf("SubmitPasskey: %v", err)
+	}
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("RequestPasskey err=%v", r.err)
+		}
+		if r.n != 654321 {
+			t.Fatalf("n=%d, quiero 654321", r.n)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SubmitPasskey did not unblock RequestPasskey")
+	}
+}

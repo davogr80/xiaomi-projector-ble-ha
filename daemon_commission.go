@@ -92,7 +92,37 @@ func (a *commissionAgent) RequestPasskey(p dbus.ObjectPath) (uint32, *dbus.Error
 	return n, nil
 }
 
-// passkeyWait is the time left for this window, capped at one minute. BlueZ
+// SubmitPasskey writes a six-digit passkey into the FIFO that RequestPasskey
+// is currently blocked reading. It is how the HTTP API answers the agent:
+// the add-on container has no shell to `echo` into the FIFO by hand, so this
+// is the only path from outside. It only writes — it never guesses, retries
+// past a closed window, or accepts anything but exactly six digits, so a
+// stray or late POST cannot leave a bogus passkey sitting in the FIFO for a
+// future attempt.
+func (d *daemon) SubmitPasskey(pin string) *apiError {
+	if _, err := parsePasskeyDigits(pin); err != nil {
+		return &apiError{Status: 400, Code: "invalid_passkey", Reason: "el passkey debe ser de seis dígitos"}
+	}
+	d.mu.Lock()
+	commissioning := d.commissioning
+	fifo := d.passkeyFIFO
+	pending := d.passkeyPending
+	d.mu.Unlock()
+	if !commissioning || fifo == "" || pending == nil {
+		return &apiError{Status: 409, Code: "no_passkey_pending", Reason: "no hay ningún passkey pendiente de confirmación"}
+	}
+	fd, err := unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return &apiError{Status: 409, Code: "passkey_fifo_unavailable"}
+	}
+	defer unix.Close(fd)
+	if _, err := unix.Write(fd, []byte(pin+"\n")); err != nil {
+		return &apiError{Status: 500, Code: "passkey_write_failed"}
+	}
+	return nil
+}
+
+// passkeyPath is the time left for this window, capped at one minute. BlueZ
 // blocks the pairing on this call, so it must never outlive the window.
 func (d *daemon) passkeyWait() time.Duration {
 	d.mu.Lock()

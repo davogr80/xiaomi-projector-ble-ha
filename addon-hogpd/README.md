@@ -41,9 +41,25 @@ privilegios amplios cuando se desactiva el modo de protección.
 | `commission` | bool | `false` | Abre ventana de alta explícita. **Nunca** borra vínculos |
 | `commission_window` | int(1,60) | `5` | Minutos de la ventana de alta |
 
-`--commission` solo se pasa si `commission` es `true`. El FIFO del PIN es
-`/run/hogpd-passkey.fifo` dentro del contenedor; escribir en él desde HAOS queda
-pendiente de resolver (no hay shell en el add-on por defecto).
+`--commission` solo se pasa si `commission` es `true`. Internamente el daemon
+sigue esperando el passkey en el FIFO `/run/hogpd-passkey.fifo`, pero desde
+2026-11-28 **no hace falta un shell dentro del contenedor para escribir ahí**:
+la API loopback expone `POST /commission/pin`, que entrega el PIN a esa misma
+espera. Es la única forma real de responder al emparejamiento desde fuera.
+
+```sh
+# En cuanto el log muestre HOGPD_PASSKEY_REQUIRED (ventana de 60s), desde
+# cualquier sitio con red del host (p. ej. un nodo exec/http-request de
+# Node-RED, que corre con host_network: true):
+curl -s -X POST http://127.0.0.1:8765/commission/pin \
+  -H 'Content-Type: application/json' \
+  -d '{"pin":"123456"}'
+```
+
+Devuelve `{"ok":true}` si lo entregó a tiempo, o un error (`no_passkey_pending`
+si ya no hay ventana abierta, `invalid_passkey` si no son seis dígitos) en caso
+contrario. El mismo filtro de `token` que `/key` y `/quiet` aplica aquí si está
+configurado.
 
 ## Construir el binario y la imagen
 
@@ -111,6 +127,9 @@ curl -s http://127.0.0.1:8765/state
 curl -s -X POST http://127.0.0.1:8765/quiet -H 'Content-Type: application/json' -d '{"seconds":90}'
 ```
 
+Para introducir el PIN durante una ventana de alta, ver `POST /commission/pin`
+más arriba.
+
 ## Riesgos y pendientes conocidos
 
 - **Sin probar nada de esto en hardware.** El primer riesgo es que la imagen
@@ -121,8 +140,10 @@ curl -s -X POST http://127.0.0.1:8765/quiet -H 'Content-Type: application/json' 
 - El build necesita red saliente desde el host HAOS durante la instalación (el
   stage `builder` descarga los fuentes de GitHub y las dependencias Go). Sin red, el
   build falla en ese paso, no en un `COPY` de un binario ausente.
-- La ventana `--commission` dentro del add-on no tiene un camino cómodo para
-  introducir el PIN (FIFO dentro del contenedor). Queda pendiente; por eso el
-  add-on no la activa por defecto.
+- `POST /commission/pin` escribe en el FIFO solo si `RequestPasskey` ya lo
+  tiene abierto para lectura (es decir, solo mientras hay de verdad una
+  ventana de 60s esperando el PIN); fuera de eso falla con
+  `no_passkey_pending` en vez de dejar un PIN sin consumir para un intento
+  futuro.
 - El add-on no arregla la causa raíz de §7.9 (Android pierde el bond tras un
   reinicio real). Es transporte y empaquetado, no emparejamiento.

@@ -17,6 +17,9 @@ type fakeControl struct {
 	calls      int
 	quiet      int
 	quietCalls int
+	pinErr     *apiError
+	lastPin    string
+	pinCalls   int
 }
 
 func (f *fakeControl) Status() daemonStatus { return f.status }
@@ -34,6 +37,12 @@ func (f *fakeControl) SendKey(name string) (keyResult, *apiError) {
 		return keyResult{}, f.err
 	}
 	return f.result, nil
+}
+
+func (f *fakeControl) SubmitPasskey(pin string) *apiError {
+	f.pinCalls++
+	f.lastPin = pin
+	return f.pinErr
 }
 
 func do(t *testing.T, h http.Handler, method, path, ctype, body string) (*http.Response, map[string]interface{}) {
@@ -236,6 +245,78 @@ func TestQuietRoute(t *testing.T) {
 		t.Fatalf("sin token no debe aplicarse: %d", c.quietCalls)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/quiet", strings.NewReader(`{"seconds":30}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Hogpd-Token", "s3cr3t")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("con token status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCommissionPinRoute(t *testing.T) {
+	cases := []struct {
+		name    string
+		ctype   string
+		body    string
+		status  int
+		errCode string
+		calls   int
+		pin     string
+	}{
+		{"pin válido", "application/json", `{"pin":"123456"}`, 200, "", 1, "123456"},
+		{"pin vacío", "application/json", `{"pin":""}`, 400, "missing_pin", 0, ""},
+		{"campo extra", "application/json", `{"pin":"123456","force":true}`, 400, "bad_json", 0, ""},
+		{"json roto", "application/json", `{"pin":`, 400, "bad_json", 0, ""},
+		{"dos objetos", "application/json", `{"pin":"123456"}{"pin":"654321"}`, 400, "trailing_data", 0, ""},
+		{"sin content-type", "", `{"pin":"123456"}`, 415, "unsupported_media_type", 0, ""},
+		{"cuerpo grande", "application/json", `{"pin":"` + strings.Repeat("1", maxRequestBody) + `"}`, 413, "request_too_large", 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &fakeControl{}
+			h := newAPIHandler(c, "")
+			resp, body := do(t, h, http.MethodPost, "/commission/pin", tc.ctype, tc.body)
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status=%d, quiero %d (body=%v)", resp.StatusCode, tc.status, body)
+			}
+			if tc.errCode != "" && body["error"] != tc.errCode {
+				t.Fatalf("error=%v, quiero %s", body["error"], tc.errCode)
+			}
+			if c.pinCalls != tc.calls {
+				t.Fatalf("llamadas=%d, quiero %d", c.pinCalls, tc.calls)
+			}
+			if tc.calls > 0 {
+				if c.lastPin != tc.pin {
+					t.Fatalf("pin=%q, quiero %q", c.lastPin, tc.pin)
+				}
+				if body["ok"] != true {
+					t.Fatalf("body=%v", body)
+				}
+			}
+		})
+	}
+	// Propaga el error del daemon (por ejemplo, ninguna ventana abierta) en
+	// vez de inventarse un 200: la API no sabe mejor que el daemon si hay un
+	// passkey pendiente.
+	errC := &fakeControl{pinErr: &apiError{Status: 409, Code: "no_passkey_pending"}}
+	h := newAPIHandler(errC, "")
+	if resp, body := do(t, h, http.MethodPost, "/commission/pin", "application/json", `{"pin":"123456"}`); resp.StatusCode != 409 || body["error"] != "no_passkey_pending" {
+		t.Fatalf("status=%d body=%v", resp.StatusCode, body)
+	}
+	// Solo POST, y la regla de token es la misma que /key y /quiet.
+	c := &fakeControl{}
+	h = newAPIHandler(c, "s3cr3t")
+	if resp, _ := do(t, h, http.MethodGet, "/commission/pin", "", ""); resp.StatusCode != 405 {
+		t.Fatalf("GET status=%d", resp.StatusCode)
+	}
+	if resp, _ := do(t, h, http.MethodPost, "/commission/pin", "application/json", `{"pin":"123456"}`); resp.StatusCode != 401 {
+		t.Fatalf("sin token status=%d", resp.StatusCode)
+	}
+	if c.pinCalls != 0 {
+		t.Fatalf("sin token no debe aplicarse: %d", c.pinCalls)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/commission/pin", strings.NewReader(`{"pin":"123456"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Hogpd-Token", "s3cr3t")
 	rec := httptest.NewRecorder()

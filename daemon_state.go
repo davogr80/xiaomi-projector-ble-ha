@@ -137,6 +137,11 @@ type daemonControl interface {
 	// QuietFor arms the advertising silence window and returns the seconds
 	// actually left. It never disconnects or touches bonds.
 	QuietFor(seconds int) int
+	// SubmitPasskey delivers a six-digit passkey to a RequestPasskey call
+	// that is currently blocked waiting on the FIFO. It is the only way to
+	// answer the agent from outside the container: the FIFO itself has no
+	// shell to write into from a stock HA add-on.
+	SubmitPasskey(pin string) *apiError
 }
 
 const (
