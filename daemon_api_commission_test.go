@@ -54,6 +54,7 @@ func TestCommissionStartRejectsActiveWindowAndBadInput(t *testing.T) {
 		{"campo_extra", `{"pairing_method":"adb","force":true}`, nil, 400, "bad_json", 0},
 		{"segundo_menos", `{"pairing_method":"adb","window_seconds":0}`, nil, 400, "invalid_window_seconds", 0},
 		{"mas_de_una_hora", `{"pairing_method":"adb","window_seconds":3601}`, nil, 400, "invalid_window_seconds", 0},
+		{"overflow_segundos", `{"pairing_method":"adb","window_seconds":10000000000}`, nil, 400, "invalid_window_seconds", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &fakeControl{startErr: tc.startErr}

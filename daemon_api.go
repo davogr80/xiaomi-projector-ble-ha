@@ -233,7 +233,9 @@ func decodeCommissionStartRequest(body io.Reader) (string, time.Duration, *apiEr
 	}
 	window := defaultCommissionWindow
 	if req.WindowSeconds != nil {
-		if *req.WindowSeconds < 1 || time.Duration(*req.WindowSeconds)*time.Second > maxCommissionWindow {
+		// Validate the integer before converting: multiplying a huge int by
+		// time.Second can overflow int64 and wrap into a negative duration.
+		if *req.WindowSeconds < 1 || *req.WindowSeconds > int(maxCommissionWindow/time.Second) {
 			return "", 0, &apiError{Status: 400, Code: "invalid_window_seconds"}
 		}
 		window = time.Duration(*req.WindowSeconds) * time.Second
