@@ -6,8 +6,8 @@ en HAOS: el Mac donde se preparó no tiene Docker y no se tocó el host.
 
 ## Qué es
 
-Un add-on local de Home Assistant que ejecuta el mismo binario del daemon HOGP
-del repo (`--mode daemon`) como proceso principal del contenedor. Con
+Un add-on de Home Assistant para HAOS aarch64 que ejecuta el mismo binario del daemon HOGP
+del repo (`--mode daemon`) como servicio supervisado por s6. Con
 `host_network: true` y `host_dbus: true` comparte la red y el bus D-Bus del host,
 de modo que:
 
@@ -17,8 +17,8 @@ de modo que:
   unidad transitoria `hogpd-test` de §7 del informe).
 
 `full_access: true` es lo que Codex recomendó para el Camino A; implica
-privilegios amplios y es una de las cosas a revisar antes de dejar de ser
-provisional.
+privilegios amplios cuando se desactiva el modo de protección.
+`NET_ADMIN` y `NET_RAW` se declaran para los sockets HCI del daemon.
 
 ## Estado (honesto)
 
@@ -48,8 +48,8 @@ pendiente de resolver (no hay shell en el add-on por defecto).
 ## Construir el binario y la imagen
 
 Desde 2026-11-28 el `Dockerfile` es multi-stage: el stage `builder`
-(`golang:1.26-alpine`) hace `git clone --depth 1 --branch "${REPO_REF}"` del
-propio repo y compila el binario ahí, y copia solo el binario resultante a la
+(`golang:1.26-alpine`) descarga `REPO_REF` con `git fetch --depth 1` del
+propio repo y compila el binario ahí. Copia solo el binario resultante a la
 imagen final de HA. Esto respeta cómo construye Supervisor (el contexto de
 build de un add-on es su propia carpeta, `addon-hogpd/`, que no tiene `go.mod`
 ni los `*.go`): en vez de depender de un `COPY` desde la raíz del repo, el
@@ -57,9 +57,11 @@ builder clona el código por su cuenta en build-time, así el add-on es
 instalable directamente desde GitHub sin pasos manuales ni binario
 pre-compilado.
 
-`REPO_URL` y `REPO_REF` son build-args (por defecto `main` del repo real);
-cambia `REPO_REF` a un tag o commit concreto si quieres fijar una versión en
-vez de seguir la rama en caliente.
+Por defecto `REPO_REF` apunta a `refs/heads/main` en GitHub. El builder
+comprueba que `daemonVersion` coincida con `BUILD_VERSION`, que Supervisor
+toma de `config.yaml` y que también se usa en el label de la imagen. La
+versión forma parte de la clave de caché de la descarga. Para un build manual
+se puede pasar un ref, tag o SHA concreto con `--build-arg REPO_REF=…`.
 
 ```sh
 # Build real en HAOS: lo hace Supervisor al instalar el add-on (ver abajo).
@@ -74,39 +76,33 @@ docker build -f addon-hogpd/Dockerfile -t local/hogpd-addon addon-hogpd
 como atajo de desarrollo para pruebas manuales fuera de Docker; **ya no son un
 requisito** para instalar desde GitHub.
 
-## Instalación manual en HAOS (para la prueba de mañana)
+## Instalación desde GitHub en HAOS
 
-Requisito: HAOS en aarch64 con el adaptador Bluetooth del host funcionando y el
-daemon ya validado a mano en §7. El add-on **no** crea bonds por sí solo.
-
-1. Copia el repo (o al menos `repository.yaml` + `addon-hogpd/`) a la carpeta
-   `addons` del host HAOS. Con el add-on Samba, la ruta compartida `addons`
-   aparece como `/addons` dentro de HAOS.
-2. Ajusta `addon-hogpd/config.yaml` (`peer`) o hazlo luego en la UI del add-on.
-   No hace falta compilar nada a mano: el `Dockerfile` clona el código y
-   compila el binario dentro de la imagen durante la instalación.
-3. HA → Ajustes → Add-ons → Tienda de add-ons → ⋮ → **Repositorios** →
-   añade la carpeta/repo local → instala **HOGP Daemon Xiaomi (provisional)**.
-   Por CLI: `ha addons install local_hogpd` (el slug puede variar; comprueba
-   `ha addons list`).
+1. En Ajustes → Add-ons → Tienda de add-ons → ⋮ → **Repositorios**, añade
+   `https://github.com/davogr80/xiaomi-projector-ble-ha`.
+2. Instala **HOGP Daemon Xiaomi (provisional)**. Supervisor construye la imagen
+   desde `addon-hogpd/` y descarga los fuentes durante el build.
+3. Configura `peer` en la UI del add-on y desactiva su modo de protección
+   para que Supervisor aplique `full_access`. Para arrancar con
+   `commission: false` se requiere un vínculo existente.
 4. Arranca el add-on y revisa el log: debe imprimir
-   `HOGPD_GATT_REGISTERED`, `HOGPD_API_READY addr=127.0.0.1:8765` y, si no hay
-   enlace, `HOGPD_ADVERTISING_ON`. Si no hay vínculo y `commission` es `false`,
+   `HOGPD_GATT_REGISTERED`, `HOGPD_API_READY addr=127.0.0.1:8765` y, si el vínculo existe pero el proyector está desconectado, `HOGPD_ADVERTISING_ON`. Si no hay vínculo y `commission` es `false`,
    sale con `HOGPD_BOND_REQUIRED` y **no** anuncia (falla en cerrado).
 
 ### Paso 0 obligatorio antes de cualquier otra prueba
 
-El Camino A solo vale si el contenedor ve el HCI MGMT del host. Dentro del
-contenedor (por ejemplo con el add-on SSH de HAOS y protección desactivada):
+El arranque del daemon sondea si puede abrir el socket HCI MGMT. Para
+repetir el sondeo en un contenedor en marcha desde el host, sustituye
+`<slug>` por el identificador completo del add-on:
 
 ```sh
-docker exec addon_local_hogpd /usr/bin/hogpd --check-host
+docker exec addon_<slug> /usr/bin/hogpd --mode daemon --ha-addon --check-host
 # Debe imprimir: HOST_MGMT_OK
 ```
 
-Si imprime `HOST_REQUIRED`, el contenedor no ve `/proc/1/comm` como `systemd`:
-ese es el criterio del binario para distinguir el host HAOS del complemento SSH.
-No sigas con el resto de pruebas hasta resolverlo: sin MGMT no hay anuncio.
+Este sondeo abre y cierra el socket sin enviar comandos HCI. El modo
+`--ha-addon` permite ejecutarlo con s6 como PID 1. Si falla el arranque, el
+log muestra el error de HCI o del daemon y s6 detiene el contenedor.
 
 Después, desde el host:
 
@@ -123,7 +119,7 @@ curl -s -X POST http://127.0.0.1:8765/quiet -H 'Content-Type: application/json' 
 - `host_dbus: true` + `full_access: true` dan al add-on acceso amplio al host.
   Aceptable para una prueba controlada, no para producción sin revisar.
 - El build necesita red saliente desde el host HAOS durante la instalación (el
-  stage `builder` hace `git clone` de GitHub y `go mod download`). Sin red, el
+  stage `builder` descarga los fuentes de GitHub y las dependencias Go). Sin red, el
   build falla en ese paso, no en un `COPY` de un binario ausente.
 - La ventana `--commission` dentro del add-on no tiene un camino cómodo para
   introducir el PIN (FIFO dentro del contenedor). Queda pendiente; por eso el

@@ -26,6 +26,7 @@ func main() {
 	mode := flag.String("mode", "pair", "pair, arrow, observe o pair-power, keys, pair-keys, daemon, inspect")
 	checkConfig := flag.Bool("check-config", false, "validar parámetros sin tocar BlueZ")
 	checkHost := flag.Bool("check-host", false, "sondear acceso HCI MGMT en el host sin enviar comandos")
+	haAddon := flag.Bool("ha-addon", false, "validar acceso HCI MGMT desde el add-on de HAOS")
 	checkBlueZ := flag.Bool("check-bluez", false, "consultar solo el estado del Xiaomi en BlueZ")
 	apiAddr := flag.String("api", "127.0.0.1:8765", "dirección loopback de la API del modo daemon")
 	hogpExtra := flag.Bool("hogp-extra", false, "añadir HID Control Point (2A4C) y Protocol Mode (2A4E), no probados en físico")
@@ -42,6 +43,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, "modo inválido: usa pair, arrow, observe, pair-power, keys, pair-keys, daemon o inspect")
 		os.Exit(2)
 	}
+	if *haAddon && (*mode != "daemon" || *checkBlueZ || *checkConfig) {
+		fmt.Fprintln(os.Stderr, "--ha-addon requiere --mode daemon (opcionalmente con --check-host)")
+		os.Exit(2)
+	}
+	if (*checkHost || *haAddon) && !*checkConfig && *mode != "inspect" {
+		if !*haAddon {
+			if err := requireHost(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+		}
+		err := probeManagementSocket()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "HCI MGMT:", err)
+			os.Exit(2)
+		}
+		if *checkHost {
+			fmt.Println("HOST_MGMT_OK")
+			return
+		}
+	}
 	address := os.Getenv("XIAOMI_BLE_PEER")
 	peer, err := peerPath(address)
 	if err != nil {
@@ -56,21 +78,11 @@ func main() {
 		runInspect(peer)
 		return
 	}
-	if !*checkBlueZ || *checkHost {
+	if !*checkBlueZ && !*haAddon {
 		if err := requireHost(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-	}
-	if *checkHost {
-		fd, err := managementSocket()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "HCI MGMT:", err)
-			os.Exit(2)
-		}
-		unix.Close(fd)
-		fmt.Println("HOST_MGMT_OK")
-		return
 	}
 	c, e := dbus.SystemBus()
 	if e != nil {
@@ -252,6 +264,23 @@ func requireHost() error {
 		return fmt.Errorf("HOST_REQUIRED: usar el host HAOS, no el complemento SSH")
 	}
 	return nil
+}
+
+func probeManagementSocket() error {
+	// Binding alone succeeds with restricted MGMT access on some kernels.
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var caps [2]unix.CapUserData
+	if err := unix.Capget(&header, &caps[0]); err != nil {
+		return fmt.Errorf("consultar capacidades: %w", err)
+	}
+	if caps[0].Effective&(1<<unix.CAP_NET_ADMIN) == 0 {
+		return fmt.Errorf("falta la capacidad efectiva CAP_NET_ADMIN")
+	}
+	fd, err := managementSocket()
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
 }
 
 func managementSocket() (int, error) {

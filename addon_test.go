@@ -31,18 +31,21 @@ func TestAddonConfigIsProvisionalAndMatchesDaemon(t *testing.T) {
 
 	// The version must be the same one /state reports, and a valid add-on
 	// version (semver only: no "-provisional" suffix).
-	if daemonVersion != "0.2.0" {
-		t.Fatalf("daemonVersion=%q: actualiza también addon-hogpd/config.yaml y su README", daemonVersion)
-	}
+	requireMatch(t, daemonVersion, `^[0-9]+\.[0-9]+\.[0-9]+$`, "semver del daemon")
 	requireMatch(t, cfg, `(?m)^version: "`+regexp.QuoteMeta(daemonVersion)+`"$`, "version del add-on")
 	requireMatch(t, cfg, `(?m)^slug: "hogpd"$`, "slug")
 	requireMatch(t, cfg, `(?m)^startup: services$`, "startup")
-	requireMatch(t, cfg, `(?m)^init: true$`, "init")
+	requireMatch(t, cfg, `(?m)^init: false$`, "s6 debe ser PID 1")
+	if regexp.MustCompile(`(?m)^host_pid:\s*true\s*$`).MatchString(cfg) {
+		t.Fatal("s6 requiere el espacio de PID privado del contenedor")
+	}
 	requireMatch(t, cfg, `(?m)^\s+- aarch64$`, "arch")
 	// Camino A de Codex: red y D-Bus del host, más privilegios amplios.
 	requireMatch(t, cfg, `(?m)^host_network: true$`, "host_network")
 	requireMatch(t, cfg, `(?m)^host_dbus: true$`, "host_dbus")
 	requireMatch(t, cfg, `(?m)^full_access: true$`, "full_access")
+	requireMatch(t, cfg, `(?m)^privileged:\n  - NET_ADMIN\n  - NET_RAW$`, "capacidades de HCI")
+	requireMatch(t, cfg, `(?m)^  token: password\?$`, "token opcional en el esquema")
 	// Commissioning must stay opt-in and off by default.
 	requireMatch(t, cfg, `(?m)^\s+commission: false$`, "commission por defecto")
 	if regexp.MustCompile(`(?m)^description: ".*(validado|probado en campo)`).MatchString(cfg) {
@@ -57,11 +60,17 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	// addon-hogpd/ (sin go.mod ni *.go), así que el stage builder clona el
 	// propio repo de GitHub y compila ahí, en vez de depender de un COPY
 	// local de un binario pre-compilado.
-	requireMatch(t, dockerfile, `(?m)^RUN git clone --depth 1 --branch "\$\{REPO_REF\}" "\$\{REPO_URL\}" \.$`, "clonado del repo en el builder")
+	requireMatch(t, dockerfile, `git fetch --depth 1 "\$\{REPO_URL\}" "\$\{REPO_REF\}"`, "checkout remoto en el builder")
+	requireMatch(t, dockerfile, `git checkout --detach FETCH_HEAD`, "checkout de la referencia solicitada")
+	requireMatch(t, dockerfile, `(?m)^ARG BUILD_VERSION=`+regexp.QuoteMeta(daemonVersion)+`$`, "versión por defecto para Docker")
+	requireMatch(t, dockerfile, `grep -Fxq "const daemonVersion = \\"\$\{BUILD_VERSION\}\\"" daemon_runtime\.go`, "versión del código remoto")
 	requireMatch(t, dockerfile, `(?m)^RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build`, "build arm64 en el builder")
 	requireMatch(t, dockerfile, `(?m)^COPY --from=builder /out/hogpd-local-pair /usr/bin/hogpd$`, "COPY del binario compilado")
 	requireMatch(t, dockerfile, `(?m)^COPY run\.sh /etc/services\.d/hogpd/run$`, "COPY de run.sh")
-	requireMatch(t, dockerfile, `io\.hass\.version="`+regexp.QuoteMeta(daemonVersion)+`"`, "label de versión")
+	requireMatch(t, dockerfile, `(?m)^COPY finish\.sh /etc/services\.d/hogpd/finish$`, "COPY de finish.sh")
+	requireMatch(t, dockerfile, `(?m)^RUN chmod 0755 /usr/bin/hogpd /etc/services\.d/hogpd/run /etc/services\.d/hogpd/finish$`, "permisos de ejecución en la imagen")
+	requireMatch(t, dockerfile, `(?m)^ENV DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket$`, "bus del host")
+	requireMatch(t, dockerfile, `io\.hass\.version="\$\{BUILD_VERSION\}"`, "label de versión")
 	// La imagen base de HA ya define ENTRYPOINT ["/init"] (s6-overlay). Un
 	// CMD/ENTRYPOINT propio aqui pasaria "/init" como ARGUMENTO al /init
 	// real, y s6-overlay-suexec revienta con "can only run as pid 1".
@@ -70,14 +79,27 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	}
 
 	run := readRepoFile(t, "addon-hogpd/run.sh")
-	requireMatch(t, run, `--mode daemon`, "modo daemon")
+	requireMatch(t, run, `^#!/command/with-contenv bashio\n`, "intérprete s6 con Bashio")
+	requireMatch(t, run, `bashio::config\.require 'peer'`, "peer obligatorio")
+	requireMatch(t, run, `--mode daemon --ha-addon`, "validación HCI en modo daemon del add-on")
 	requireMatch(t, run, `--api "\$\{API\}"`, "API desde options")
 	// --commission solo puede aparecer dentro del condicional explícito.
 	if regexp.MustCompile(`(?m)^\s*exec .*--commission`).MatchString(run) {
 		t.Fatal("run.sh no debe activar --commission fuera del condicional")
 	}
-	requireMatch(t, run, `bashio::var\.true "\$\{COMMISSION\}"`, "commission opt-in")
-	requireMatch(t, run, `HOGPD_TOKEN`, "token opcional")
+	requireMatch(t, run, `bashio::config\.true 'commission'`, "commission opt-in")
+	requireMatch(t, run, `if bashio::config\.has_value 'token'; then`, "token opcional")
+	requireMatch(t, run, `(?m)^exec /usr/bin/hogpd "\$@"$`, "daemon supervisado en primer plano")
+
+	finish := readRepoFile(t, "addon-hogpd/finish.sh")
+	requireMatch(t, finish, `> /run/s6-linux-init-container-results/exitcode`, "s6 conserva el estado de salida")
+	requireMatch(t, finish, `(?m)^exec /run/s6/basedir/bin/halt$`, "s6 para el contenedor al salir el daemon")
+
+	linux := readRepoFile(t, "hci_linux.go")
+	requireMatch(t, linux, `if \*haAddon && \(\*mode != "daemon" \|\| \*checkBlueZ \|\| \*checkConfig\)`, "la excepción de PID solo vale para el daemon del add-on")
+	requireMatch(t, linux, `if \(\*checkHost \|\| \*haAddon\)[^\n]+\{(?s:.*?)err := probeManagementSocket\(\)`, "sondeo de MGMT antes de arrancar")
+	requireMatch(t, linux, `func probeManagementSocket\(\) error \{(?s:.*?)\.Effective&\(1<<unix\.CAP_NET_ADMIN\)(?s:.*?)fd, err := managementSocket\(\)`, "capacidad efectiva y apertura del socket MGMT")
+	requireMatch(t, linux, `if !\*checkBlueZ && !\*haAddon \{\s*if err := requireHost\(\)`, "protección de PID para el resto de modos")
 }
 
 func TestAddonBuildScriptMatchesDocumentedBuild(t *testing.T) {
