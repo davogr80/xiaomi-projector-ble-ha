@@ -70,17 +70,20 @@ type daemon struct {
 
 	// quietUntil is the end of the /quiet window (advertising only). It is
 	// purely a timer: it never disconnects, unsubscribes or touches bonds.
-	quietUntil time.Time
+	quietUntil      time.Time
+	quietGeneration uint64
+	quietWithdrawal quietMGMTWithdrawal
 
 	advMu  sync.Mutex
 	mgmtFD int
 
 	// Injection points for offline tests. Nil means the real BlueZ/HCI/API
 	// implementation. They never widen what the daemon is allowed to do.
-	facts      func() (bonded, connected bool, peers []string, err error)
-	emitReport func([]byte) error
-	advWant    func(bool)
-	owner      func() (string, error)
+	facts               func() (bonded, connected bool, peers []string, err error)
+	emitReport          func([]byte) error
+	advWant             func(bool)
+	owner               func() (string, error)
+	withdrawAdvertising func() error
 }
 
 // peerFacts reads the peer view from BlueZ, or from the injected source in
@@ -96,7 +99,13 @@ func (d *daemon) Status() daemonStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	snap := d.obs.snapshot()
-	obs := d.obs.observability(time.Now())
+	now := time.Now()
+	obs := d.obs.observability(now)
+	quietSeconds := quietRemaining(now, d.quietUntil)
+	withdrawal := quietWithdrawalInactive
+	if quietSeconds > 0 {
+		withdrawal = d.quietWithdrawal
+	}
 	st := daemonStatus{
 		Version:             daemonVersion,
 		Bonded:              d.bonded,
@@ -114,7 +123,8 @@ func (d *daemon) Status() daemonStatus {
 		KeysRejected:        d.keysRejected,
 		SMPFailures:         obs.smpFailures,
 		PeerRebondSuspected: !d.report.subscribed.Load() && obs.recentSMP >= 2,
-		QuietSeconds:        quietRemaining(time.Now(), d.quietUntil),
+		QuietSeconds:        quietSeconds,
+		QuietMGMTWithdrawal: withdrawal,
 		PowerAvailable:      false,
 	}
 	if !d.lastKeyAt.IsZero() {
@@ -134,11 +144,16 @@ func (d *daemon) QuietFor(seconds int) int {
 		seconds = maxQuietSeconds
 	}
 	d.mu.Lock()
-	until := time.Now().Add(time.Duration(seconds) * time.Second)
+	now := time.Now()
+	if !d.quietActive(now) {
+		d.quietGeneration++
+		d.quietWithdrawal = quietWithdrawalPending
+	}
+	until := now.Add(time.Duration(seconds) * time.Second)
 	if until.After(d.quietUntil) {
 		d.quietUntil = until
 	}
-	left := quietRemaining(time.Now(), d.quietUntil)
+	left := quietRemaining(now, d.quietUntil)
 	d.mu.Unlock()
 	return left
 }

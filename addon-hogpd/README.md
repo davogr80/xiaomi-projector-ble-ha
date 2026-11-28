@@ -168,11 +168,19 @@ acción de encendido existente es:
 
 La llamada directa espera a que termine el script. Conserva el tratamiento
 de errores predeterminado de HA para que un fallo detenga la secuencia.
-El script solicita 90 s, espera dos segundos y comprueba que el daemon
-reporte una ventana activa y el anuncio desactivado. E4 debe confirmar que
-se retira el anuncio en el controlador y que 90 s bastan para el arranque.
-Si aparece `HOGPD_ADVERTISING_OFF_FAILED`, el estado local de 0.2.3 puede
-indicar un anuncio apagado pese al fallo de retirada.
+El script solicita 90 s, espera dos segundos y exige una ventana activa,
+`advertising: false` y `quiet_mgmt_withdrawal: confirmed`. El daemon publica
+`confirmed` cuando MGMT confirma la retirada de la instancia del daemon
+durante esa ventana. El script detiene el encendido si la retirada falla
+(`failed`), sigue sin confirmarse (`pending`), la ventana termina
+(`inactive`) o el daemon omite el campo. Si el anuncio ya figuraba apagado
+al abrir la ventana, ese estado local por sí solo deja la retirada pendiente.
+Una extensión conserva el resultado de la ventana activa.
+
+El campo confirma una operación del plano de control MGMT. E4 sigue siendo
+necesaria para observar el anuncio real y verificar que 90 s bastan para
+el arranque. El script también se detiene con el daemon 0.2.3 anterior a este cambio,
+que carece del campo.
 
 El formato de las acciones y sus respuestas está documentado en
 [RESTful Command](https://www.home-assistant.io/integrations/rest_command/)

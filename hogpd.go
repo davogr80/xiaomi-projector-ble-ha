@@ -267,11 +267,17 @@ func (d *daemon) setAdvertising(want bool) {
 	d.advMu.Lock()
 	defer d.advMu.Unlock()
 	d.mu.Lock()
-	current := d.advertising
-	d.mu.Unlock()
-	if want == current {
+	if want == d.advertising {
+		d.mu.Unlock()
 		return
 	}
+	quiet := d.quietActive(time.Now())
+	generation := d.quietGeneration
+	if want && quiet {
+		d.mu.Unlock()
+		return // /quiet may have started after wantAdvertising returned.
+	}
+	d.mu.Unlock()
 	if want {
 		if err := d.addAdvertising(); err != nil {
 			fmt.Println("HOGPD_ADVERTISING_FAILED", err)
@@ -284,13 +290,21 @@ func (d *daemon) setAdvertising(want bool) {
 		fmt.Println("HOGPD_ADVERTISING_ON instance=1 timeout=0")
 		return
 	}
-	if err := d.removeAdvertising(); err != nil {
-		fmt.Println("HOGPD_ADVERTISING_OFF_FAILED", err)
-		d.closeMGMT()
-	}
+	err := d.removeAdvertising()
 	d.mu.Lock()
 	d.advertising = false
+	if quiet && generation == d.quietGeneration && d.quietActive(time.Now()) {
+		d.quietWithdrawal = quietWithdrawalConfirmed
+		if err != nil {
+			d.quietWithdrawal = quietWithdrawalFailed
+		}
+	}
 	d.mu.Unlock()
+	if err != nil {
+		fmt.Println("HOGPD_ADVERTISING_OFF_FAILED", err)
+		d.closeMGMT()
+		return
+	}
 	fmt.Println("HOGPD_ADVERTISING_OFF")
 }
 
@@ -335,6 +349,9 @@ func (d *daemon) addAdvertising() error {
 }
 
 func (d *daemon) removeAdvertising() error {
+	if d.withdrawAdvertising != nil {
+		return d.withdrawAdvertising()
+	}
 	fd, err := d.mgmt()
 	if err != nil {
 		return err

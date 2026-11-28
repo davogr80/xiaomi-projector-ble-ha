@@ -66,17 +66,24 @@ class HAQuietExampleTests(unittest.TestCase):
                              {},
                          ])
 
-    def test_requires_active_window_and_advertising_off(self):
-        self.check_guard(4, "hogpd_state",
-                         {"status": 200, "content": {"advertising": False, "quiet_seconds": 88}}, [
-                             {"status": 503},
-                             {"status": 200, "content": "not JSON"},
-                             {"status": 200, "content": {"advertising": True, "quiet_seconds": 88}},
-                             {"status": 200, "content": {"advertising": False}},
-                             {"status": 200, "content": {"advertising": False, "quiet_seconds": 0}},
-                             {"status": 200, "content": {"quiet_seconds": 88}},
-                             {"status": 200, "content": {"advertising": False, "quiet_seconds": "88"}},
-                         ])
+    def test_requires_active_window_and_confirmed_mgmt_withdrawal(self):
+        good = {"advertising": False, "quiet_seconds": 88, "quiet_mgmt_withdrawal": "confirmed"}
+        self.check_guard(4, "hogpd_state", {"status": 200, "content": good}, [
+            {"status": 503},
+            {"status": 200, "content": "not JSON"},
+            {"status": 200, "content": {"advertising": False, "quiet_seconds": 88}},
+            *({"status": 200, "content": {**good, field: value}} for field, value in [
+                ("quiet_mgmt_withdrawal", "failed"),
+                ("quiet_mgmt_withdrawal", "pending"),
+                ("quiet_mgmt_withdrawal", "inactive"),
+                ("quiet_mgmt_withdrawal", True),
+                ("advertising", True),
+                ("quiet_seconds", 0),
+                ("quiet_seconds", "88"),
+            ]),
+            {"status": 200, "content": {"advertising": False, "quiet_mgmt_withdrawal": "confirmed"}},
+            {"status": 200, "content": {"quiet_seconds": 88, "quiet_mgmt_withdrawal": "confirmed"}},
+        ])
 
 
 if __name__ == "__main__":

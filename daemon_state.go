@@ -89,6 +89,17 @@ func advanceCapture(subscribed, armed, tracked, captured bool, gen, capture uint
 	return true, true, capture, false
 }
 
+// quietMGMTWithdrawal describes the daemon's Remove Advertising result for the
+// current quiet window. Confirmation comes from MGMT, not radio observation.
+type quietMGMTWithdrawal string
+
+const (
+	quietWithdrawalInactive  quietMGMTWithdrawal = "inactive"
+	quietWithdrawalPending   quietMGMTWithdrawal = "pending"
+	quietWithdrawalConfirmed quietMGMTWithdrawal = "confirmed"
+	quietWithdrawalFailed    quietMGMTWithdrawal = "failed"
+)
+
 // daemonStatus is the JSON contract of GET /state. It intentionally omits the
 // peer address, link keys and any D-Bus object path detail.
 type daemonStatus struct {
@@ -115,7 +126,8 @@ type daemonStatus struct {
 	// (§7.9), not sending keys.
 	PeerRebondSuspected bool `json:"peer_rebond_suspected"`
 	// QuietSeconds is the remaining /quiet window, 0 when not quiet.
-	QuietSeconds int `json:"quiet_seconds,omitempty"`
+	QuietSeconds        int                 `json:"quiet_seconds,omitempty"`
+	QuietMGMTWithdrawal quietMGMTWithdrawal `json:"quiet_mgmt_withdrawal"`
 	// PowerAvailable is always false in this phase. It exists so callers do
 	// not have to guess.
 	PowerAvailable bool `json:"power_available"`

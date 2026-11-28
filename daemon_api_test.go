@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeControl struct {
@@ -330,5 +332,65 @@ func TestUnknownRoute(t *testing.T) {
 	h := newAPIHandler(&fakeControl{}, "")
 	if resp, _ := do(t, h, http.MethodGet, "/power", "", ""); resp.StatusCode != 404 {
 		t.Fatalf("status=%d", resp.StatusCode)
+	}
+}
+
+func TestStateQuietWithdrawal(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		removeErr error
+		want      string
+	}{
+		{name: "success", want: "confirmed"},
+		{name: "failure", removeErr: errors.New("MGMT rejected removal"), want: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDaemon(t, &linkObserver{})
+			h := newAPIHandler(d, "")
+			check := func(want string, advertising bool) {
+				t.Helper()
+				resp, body := do(t, h, http.MethodGet, "/state", "", "")
+				if resp.StatusCode != 200 || body["quiet_mgmt_withdrawal"] != want || body["advertising"] != advertising {
+					t.Fatalf("status=%d body=%v, want withdrawal=%q advertising=%t", resp.StatusCode, body, want, advertising)
+				}
+			}
+			d.withdrawAdvertising = func() error {
+				check("pending", true)
+				return tc.removeErr
+			}
+			check("inactive", false)
+			do(t, h, http.MethodPost, "/quiet", "application/json", `{"seconds":90}`)
+			d.setAdvertising(false)
+			check("pending", false) // Local off with no MGMT request.
+			d.advertising = true
+			check("pending", true)
+			d.setAdvertising(false)
+			check(tc.want, false)
+			do(t, h, http.MethodPost, "/quiet", "application/json", `{"seconds":90}`)
+			d.setAdvertising(false)
+			check(tc.want, false) // An extension and a no-op retain the result.
+			d.quietUntil = time.Now().Add(-time.Second)
+			check("inactive", false)
+			d.QuietFor(90)
+			check("pending", false) // A fresh window cannot reuse an old result.
+		})
+	}
+}
+
+func TestStateQuietWithdrawalSpanningWindows(t *testing.T) {
+	d := newTestDaemon(t, &linkObserver{})
+	d.QuietFor(90)
+	d.advertising = true
+	d.withdrawAdvertising = func() error {
+		d.mu.Lock()
+		d.quietUntil = time.Now().Add(-time.Second)
+		d.mu.Unlock()
+		d.QuietFor(90)
+		return nil
+	}
+	d.setAdvertising(false)
+	_, body := do(t, newAPIHandler(d, ""), http.MethodGet, "/state", "", "")
+	if body["quiet_mgmt_withdrawal"] != "pending" {
+		t.Fatalf("previous window's withdrawal leaked into the new window: %v", body)
 	}
 }

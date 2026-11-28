@@ -1023,7 +1023,7 @@ Siete pruebas de campo, alineadas con la lista E1–E7 de Codex:
 | `POST /quiet` (S1) | Implementado en main | `daemon_api.go`, `daemon_api_test.go` y `daemon_observability_test.go`. En campo, E4. |
 | Add-on base (Camino A) | Implementado en main | `config.yaml`, `Dockerfile`, `run.sh` y pruebas en `addon_test.go`. Imagen y arranque requieren campo. |
 | `pairing_method` | Implementado en main, versión 0.2.3 | `passkey` es el valor predeterminado y `justworks` exige selección explícita y ventana de alta. Pruebas en `daemon_commission_test.go` y `addon_test.go`. |
-| Propuesta 2, configuración de HA Core | Implementado offline | §8 aporta un ejemplo de REST y una secuencia previa al encendido que verifica la respuesta y el estado. |
+| Propuesta 2, configuración de HA Core | Implementado offline | §8 exige una ventana activa con retirada confirmada por MGMT. Pruebas en `daemon_api_test.go` y `test_ha_quiet_example.py`. E4 conserva la validación del anuncio real. |
 | Propuesta 2, integración con el encendido real | Requiere campo y decisión | E7 para verificar acceso desde Core y E4 para comprobar el silencio. Después, elegir la secuencia de encendido existente donde insertar el paso y confirmar el tratamiento de fallos. |
 | S2 | No implementado, requiere especificación y decisión | Las fuentes agrupan S2/S3/S4. No asignan una operación concreta a S2. |
 | S3 | No implementado, requiere especificación y decisión | Las fuentes no identifican qué fallo activa S3 ni su alcance. |
@@ -1096,14 +1096,22 @@ declara `GET /state`, `POST /quiet` y `script.hogpd_prepare_start`. La guía de
 [configuración del add-on](../addon-hogpd/README.md#configuración-de-ha-core-para-quiet)
 explica cómo insertar ese paso en la secuencia existente. El ejemplo pide
 90 s, comprueba la respuesta y consulta una vez el estado tras dar al bucle
-de anuncio dos segundos para aplicar el cambio.
+de anuncio dos segundos para aplicar el cambio. Solo continúa con una ventana
+activa, `advertising: false` y `quiet_mgmt_withdrawal: confirmed`. El campo
+de `GET /state` distingue `inactive` (sin ventana), `pending` (sin retirada
+confirmada), `failed` (error de retirada) y `confirmed` (MGMT completó con
+éxito la retirada de la instancia del daemon durante la ventana). Si el
+anuncio ya figuraba apagado al empezar la ventana, el estado queda en
+`pending`. La extensión de una ventana activa conserva su resultado.
+Un campo ausente, por ejemplo al usar el daemon anterior, detiene el script.
 
 E7 debe comprobar `GET /state` desde **HA Core**. El add-on comparte la red
 del host y el daemon solo acepta un bind loopback. Si Core no alcanza ese
 loopback, el transporte sigue pendiente de decisión. E4 debe comprobar
-el anuncio real y contrastarlo con el log. En 0.2.3, tras un error de retirada
-MGMT, el estado local todavía puede mostrar `advertising: false`.
-`HOGPD_ADVERTISING_OFF_FAILED` invalida esa comprobación en campo.
+el anuncio real y contrastarlo con el log. `confirmed` representa una
+confirmación del plano de control MGMT para esa instancia. El estado local
+`advertising: false` puede aparecer incluso tras
+`HOGPD_ADVERTISING_OFF_FAILED`.
 El control de teclas desde HA y su tratamiento de 409/503 siguen pendientes
 de una secuencia concreta y de la prueba E6.
 
