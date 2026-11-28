@@ -948,8 +948,9 @@ versión válida y coincidir con esta constante.
 ```
 gofmt -l .                                   -> vacío
 go vet ./...                                 -> limpio (darwin)
-go test -race ./...                          -> ok, 56 pruebas de nivel superior
-                                                (106 incluyendo subtests)
+go test -race ./...                          -> ok, 59 pruebas de nivel superior
+                                                (109 incluyendo subtests; 3 son
+                                                de §7.11)
 GOOS=linux GOARCH=arm64 go vet ./...         -> limpio
 GOOS=linux GOARCH=arm64 go test -c -o /tmp/daemon-tests-arm64 .  -> compila
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false \
