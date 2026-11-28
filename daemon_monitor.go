@@ -115,6 +115,7 @@ func (d *daemon) monitor() {
 	for range tick.C {
 		d.refresh()
 		d.commissionCheck()
+		d.maybeStartAddRemote(time.Now())
 
 		snap := d.obs.snapshot()
 		d.mu.Lock()

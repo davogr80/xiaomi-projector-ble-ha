@@ -210,6 +210,68 @@ func adbReconnect(ctx context.Context, target string, deadline time.Time) {
 	}
 }
 
+// addRemoteAction is Xiaomi's own pairing screen. A passive BLE advertisement
+// is not enough to make the projector reconnect after a Pi reboot; this
+// activity starts the BleRemoteControllerService scan that does connect.
+const addRemoteAction = "com.xiaomi.mitv.settings.ADD_REMOTE"
+
+const (
+	addRemoteDelay   = 5 * time.Second
+	addRemoteBackoff = 20 * time.Second
+)
+
+// adbStartAddRemote launches the pairing screen through the already configured
+// ADB target. The device-offline recovery reuses the field-proven helper and
+// never changes the retry policy of the passkey reader.
+func adbStartAddRemote(ctx context.Context, target string, deadline time.Time) error {
+	args := []string{"-s", target, "shell", "am", "start", "-W", "-a", addRemoteAction}
+	adbLogf("HOGPD_ADB_ADDREMOTE_START target=%s", target)
+	out, err := adbRun(ctx, min(adbCommandLimit, time.Until(deadline)), args...)
+	refusal := adbConnectRefusal(out)
+	clear(out)
+	if adbDeviceOffline(err) {
+		adbReconnect(ctx, target, deadline)
+		out, err = adbRun(ctx, min(adbCommandLimit, time.Until(deadline)), args...)
+		refusal = adbConnectRefusal(out)
+		clear(out)
+	}
+	if err != nil || refusal != "" {
+		detail := adbDetail(err)
+		if refusal != "" {
+			detail = refusal
+		}
+		if detail == "" {
+			detail = "no response"
+		}
+		adbLogf("HOGPD_ADB_ADDREMOTE_FAILED target=%s detail=%q", target, detail)
+		return fmt.Errorf("am start: %s", detail)
+	}
+	adbLogf("HOGPD_ADB_ADDREMOTE_OK target=%s", target)
+	return nil
+}
+
+// maybeStartAddRemote runs from the 1 s supervisor. It only acts while the
+// daemon is really advertising without a link in ADB mode; a connected peer,
+// a quiet window, a stale BlueZ or no configured target all leave the
+// projector screen untouched. The backoff is pushed before the launch so a
+// slow ADB call cannot overlap a second one.
+func (d *daemon) maybeStartAddRemote(now time.Time) {
+	d.mu.Lock()
+	if d.adbTarget == "" || !d.advertising || d.connected || d.bluezStale ||
+		d.quietActive(now) || now.Before(d.addRemoteNextAt) {
+		d.mu.Unlock()
+		return
+	}
+	target := d.adbTarget
+	deadline := now.Add(adbCommandLimit)
+	d.addRemoteNextAt = now.Add(addRemoteBackoff)
+	d.mu.Unlock()
+
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	_ = adbStartAddRemote(ctx, target, deadline)
+}
+
 // adbDumpCommand reads the UI hierarchy through a device-side temp file.
 // `uiautomator dump /dev/stdout` does not work on the MiProjLAS2 (Android
 // 6.0.1): that build only writes the XML to a real path and is then killed, so

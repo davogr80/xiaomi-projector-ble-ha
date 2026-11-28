@@ -286,6 +286,10 @@ func (d *daemon) setAdvertising(want bool) {
 		}
 		d.mu.Lock()
 		d.advertising = true
+		// Start the "no passive reconnect" timer when advertising really
+		// begins, not at daemon startup. A link arriving before the delay
+		// leaves the projector screen untouched.
+		d.addRemoteNextAt = time.Now().Add(addRemoteDelay)
 		d.mu.Unlock()
 		fmt.Println("HOGPD_ADVERTISING_ON instance=1 timeout=0")
 		return

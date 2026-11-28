@@ -64,6 +64,10 @@ type daemon struct {
 	// passkeyPending is the live wait inside RequestPasskey; Cancel closes it
 	// so a cancelled pairing never keeps the agent waiting the full timeout.
 	passkeyPending chan struct{}
+	// addRemoteNextAt is the earliest time the ADB pairing method may open
+	// Xiaomi's "Add remote" screen again. It is set when advertising starts
+	// and pushed back by a backoff after each launch, never by a new window.
+	addRemoteNextAt time.Time
 	// stdinLines carries whole lines read from os.Stdin by the single
 	// background reader goroutine started by ensureStdinReader. Buffered to
 	// one: RequestPasskey only ever cares about the latest line delivered
