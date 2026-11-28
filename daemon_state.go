@@ -107,6 +107,15 @@ type daemonStatus struct {
 	LastKeyAt         string `json:"last_key_at,omitempty"`
 	KeysAccepted      uint64 `json:"keys_accepted"`
 	KeysRejected      uint64 `json:"keys_rejected"`
+	// SMPFailures counts received SMP Pairing Failed messages since start.
+	SMPFailures uint64 `json:"smp_failures"`
+	// PeerRebondSuspected is true when at least two SMP Pairing
+	// Request/Failed messages were seen inside the last 60 s and no
+	// subscription has completed since: the peer is retrying the bond
+	// (§7.9), not sending keys.
+	PeerRebondSuspected bool `json:"peer_rebond_suspected"`
+	// QuietSeconds is the remaining /quiet window, 0 when not quiet.
+	QuietSeconds int `json:"quiet_seconds,omitempty"`
 	// PowerAvailable is always false in this phase. It exists so callers do
 	// not have to guess.
 	PowerAvailable bool `json:"power_available"`
@@ -125,7 +134,15 @@ type keyResult struct {
 type daemonControl interface {
 	Status() daemonStatus
 	SendKey(name string) (keyResult, *apiError)
+	// QuietFor arms the advertising silence window and returns the seconds
+	// actually left. It never disconnects or touches bonds.
+	QuietFor(seconds int) int
 }
+
+const (
+	defaultQuietSeconds = 90
+	maxQuietSeconds     = 600
+)
 
 // apiError carries the HTTP status and stable reason code.
 type apiError struct {

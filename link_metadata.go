@@ -6,7 +6,26 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// Observability windows. They are constants (not flags) so the behaviour is
+// identical in tests and in the field; values are documented in
+// docs/daemon.md §7.10.
+const (
+	// rebondWindow is how far back received SMP Pairing Request / Pairing
+	// Failed events are counted for peer_rebond_suspected.
+	rebondWindow = 60 * time.Second
+	// stormShortLink is the duration below which a link counts as a failed
+	// reconnect attempt.
+	stormShortLink = 2 * time.Second
+	// stormWindow is how many consecutive short links trigger the pause.
+	stormWindow = 3
+	// stormCooldown is how long advertising stays off after such a storm.
+	stormCooldown = 30 * time.Second
+)
+
+const smpCID = 6
 
 // linkState is an immutable, coherent view of the observed connection.
 type linkState struct {
@@ -36,6 +55,119 @@ type linkObserver struct {
 	tracked       bool
 	generation    atomic.Uint64
 	monitorFailed atomic.Bool
+
+	// Reconnect-storm bookkeeping, guarded by mu. durations holds the last
+	// stormWindow completed link lifetimes in chronological order.
+	connectAt time.Time
+	connected bool
+	durations []time.Duration
+	lastEnd   time.Time
+
+	// SMP observability, guarded by mu. smpEvents holds the timestamps of
+	// received Pairing Request / Pairing Failed messages since the last
+	// successful subscription (see noteSubscribed).
+	smpRequests uint64
+	smpFailures uint64
+	smpEvents   []time.Time
+}
+
+// obsReport is the coherent observability view exposed by /state.
+type obsReport struct {
+	generation  uint64
+	smpRequests uint64
+	smpFailures uint64
+	recentSMP   int
+	storm       bool
+}
+
+func (d *linkObserver) noteConnectedLocked(at time.Time) {
+	d.connectAt = at
+	d.connected = true
+}
+
+func (d *linkObserver) noteDisconnectedLocked(at time.Time) {
+	if !d.connected {
+		return
+	}
+	dur := at.Sub(d.connectAt)
+	if dur < 0 {
+		dur = 0
+	}
+	d.durations = append(d.durations, dur)
+	if len(d.durations) > stormWindow {
+		d.durations = d.durations[len(d.durations)-stormWindow:]
+	}
+	d.lastEnd = at
+	d.connected = false
+}
+
+func (d *linkObserver) noteSMPLocked(op byte, at time.Time) {
+	switch op {
+	case 0x01:
+		d.smpRequests++
+	case 0x05:
+		d.smpFailures++
+	default:
+		return
+	}
+	d.smpEvents = append(d.smpEvents, at)
+}
+
+// noteConnected/noteDisconnected/noteSMP are the locking entry points used by
+// tests; accept calls the *Locked variants because it already holds the mutex.
+func (d *linkObserver) noteConnected(at time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.noteConnectedLocked(at)
+}
+
+func (d *linkObserver) noteDisconnected(at time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.noteDisconnectedLocked(at)
+}
+
+func (d *linkObserver) noteSMP(op byte, at time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.noteSMPLocked(op, at)
+}
+
+// noteSubscribed clears the SMP window: a completed subscription means the
+// peer got past pairing, so earlier retries are no longer evidence of a
+// rebond loop. Counters are cumulative and never reset.
+func (d *linkObserver) noteSubscribed() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.smpEvents = nil
+}
+
+// observability prunes the SMP window and evaluates the storm condition.
+// It never changes connection state.
+func (d *linkObserver) observability(now time.Time) obsReport {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	cut := now.Add(-rebondWindow)
+	kept := d.smpEvents[:0]
+	for _, at := range d.smpEvents {
+		if at.After(cut) {
+			kept = append(kept, at)
+		}
+	}
+	d.smpEvents = kept
+	storm := len(d.durations) >= stormWindow && now.Sub(d.lastEnd) < stormCooldown
+	for _, dur := range d.durations {
+		if dur >= stormShortLink {
+			storm = false
+		}
+	}
+	return obsReport{
+		generation:  d.generation.Load(),
+		smpRequests: d.smpRequests,
+		smpFailures: d.smpFailures,
+		recentSMP:   len(kept),
+		storm:       storm,
+	}
 }
 
 func (d *linkObserver) snapshot() linkState {
@@ -67,6 +199,23 @@ func (d *linkObserver) accept(b []byte) string {
 			return fmt.Sprintf("ATC_SUB_WRITE handle=0x%04x attr=0x%04x", d.handle, binary.LittleEndian.Uint16(p[9:11]))
 		}
 		flags := binary.LittleEndian.Uint16(p[:2])
+		if binary.LittleEndian.Uint16(p[6:8]) == smpCID {
+			// SMP (fixed CID 6). Only messages received from the peer (kind 5
+			// is RX, same convention as ATT below) on the tracked handle count.
+			// Payload is never logged; only the opcode class.
+			if kind != 5 || flags&0x0fff != d.handle || flags&0x3000 == 0x1000 {
+				return ""
+			}
+			switch p[8] {
+			case 0x01:
+				d.noteSMPLocked(0x01, time.Now())
+				return fmt.Sprintf("SMP direction=RX handle=0x%04x opcode=0x01 PAIRING_REQUEST", d.handle)
+			case 0x05:
+				d.noteSMPLocked(0x05, time.Now())
+				return fmt.Sprintf("SMP direction=RX handle=0x%04x opcode=0x05 PAIRING_FAILED", d.handle)
+			}
+			return ""
+		}
 		if flags&0x0fff != d.handle || flags&0xc000 != 0 || flags&0x3000 == 0x1000 || binary.LittleEndian.Uint16(p[6:8]) != 4 {
 			return ""
 		}
@@ -98,6 +247,7 @@ func (d *linkObserver) accept(b []byte) string {
 				d.handle = handle
 				d.tracked = true
 				d.generation.Add(1)
+				d.noteConnectedLocked(time.Now())
 				return fmt.Sprintf("CONNECTED handle=0x%04x", handle)
 			}
 			if d.tracked && handle == d.handle {
@@ -106,6 +256,7 @@ func (d *linkObserver) accept(b []byte) string {
 		}
 		if len(p) == 6 && p[0] == 5 && p[1] == 4 && p[2] == 0 && d.tracked && binary.LittleEndian.Uint16(p[3:5]) == d.handle {
 			d.tracked = false
+			d.noteDisconnectedLocked(time.Now())
 			return fmt.Sprintf("DISCONNECTED handle=0x%04x reason=0x%02x", d.handle, p[5])
 		}
 	}

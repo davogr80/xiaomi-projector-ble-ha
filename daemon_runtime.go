@@ -68,6 +68,10 @@ type daemon struct {
 	keysAccepted uint64
 	keysRejected uint64
 
+	// quietUntil is the end of the /quiet window (advertising only). It is
+	// purely a timer: it never disconnects, unsubscribes or touches bonds.
+	quietUntil time.Time
+
 	advMu  sync.Mutex
 	mgmtFD int
 
@@ -92,27 +96,64 @@ func (d *daemon) Status() daemonStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	snap := d.obs.snapshot()
+	obs := d.obs.observability(time.Now())
 	st := daemonStatus{
-		Version:           daemonVersion,
-		Bonded:            d.bonded,
-		Connected:         d.connected,
-		Subscribed:        d.report.subscribed.Load() && d.armed && d.captured,
-		Advertising:       d.advertising,
-		GATTRegistered:    d.gattReady,
-		Generation:        snap.generation,
-		MonitorOK:         snap.monitorOK,
-		Blocked:           d.blocked,
-		LayoutFingerprint: d.layoutFP,
-		Commissioning:     d.commissioning,
-		LastKey:           d.lastKey,
-		KeysAccepted:      d.keysAccepted,
-		KeysRejected:      d.keysRejected,
-		PowerAvailable:    false,
+		Version:             daemonVersion,
+		Bonded:              d.bonded,
+		Connected:           d.connected,
+		Subscribed:          d.report.subscribed.Load() && d.armed && d.captured,
+		Advertising:         d.advertising,
+		GATTRegistered:      d.gattReady,
+		Generation:          snap.generation,
+		MonitorOK:           snap.monitorOK,
+		Blocked:             d.blocked,
+		LayoutFingerprint:   d.layoutFP,
+		Commissioning:       d.commissioning,
+		LastKey:             d.lastKey,
+		KeysAccepted:        d.keysAccepted,
+		KeysRejected:        d.keysRejected,
+		SMPFailures:         obs.smpFailures,
+		PeerRebondSuspected: !d.report.subscribed.Load() && obs.recentSMP >= 2,
+		QuietSeconds:        quietRemaining(time.Now(), d.quietUntil),
+		PowerAvailable:      false,
 	}
 	if !d.lastKeyAt.IsZero() {
 		st.LastKeyAt = d.lastKeyAt.UTC().Format(time.RFC3339)
 	}
 	return st
+}
+
+// QuietFor arms the advertising silence window. It is additive (a shorter
+// request never shortens a longer one), bounded by the caller, and it only
+// affects advertising: no link, subscription or bond is touched.
+func (d *daemon) QuietFor(seconds int) int {
+	if seconds < 1 {
+		seconds = defaultQuietSeconds
+	}
+	if seconds > maxQuietSeconds {
+		seconds = maxQuietSeconds
+	}
+	d.mu.Lock()
+	until := time.Now().Add(time.Duration(seconds) * time.Second)
+	if until.After(d.quietUntil) {
+		d.quietUntil = until
+	}
+	left := quietRemaining(time.Now(), d.quietUntil)
+	d.mu.Unlock()
+	return left
+}
+
+// quietActive reports whether advertising must stay off. Caller holds d.mu.
+func (d *daemon) quietActive(now time.Time) bool {
+	return now.Before(d.quietUntil)
+}
+
+// quietRemaining rounds up so a 90 s window never reports 89 s immediately.
+func quietRemaining(now, until time.Time) int {
+	if !now.Before(until) {
+		return 0
+	}
+	return int((until.Sub(now) + time.Second - 1) / time.Second)
 }
 
 func (d *daemon) freshGate() (gateState, error) {

@@ -58,6 +58,9 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 			d.captured = false
 			d.captureGen = 0
 			d.mu.Unlock()
+			// A completed subscription ends the rebond-suspicion window: the
+			// peer got past pairing, so older SMP retries are stale evidence.
+			d.obs.noteSubscribed()
 			fmt.Println("HOGPD_HOGP_SUBSCRIBED")
 		},
 		onStop: func() {

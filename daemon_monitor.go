@@ -86,11 +86,18 @@ func (d *daemon) bluezOwnerChanged() bool {
 // wantAdvertising is the single advertising policy: only when a bond exists,
 // no link is tracked, the HCI monitor is healthy and BlueZ has not restarted.
 // With a dead monitor the daemon must stop advertising instead of pretending
-// to be operational.
+// to be operational. Two timers can also veto advertising without touching the
+// link: the /quiet window (§7.10 S1) and the reconnect-storm backoff (§7.10 c).
 func (d *daemon) wantAdvertising() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	snap := d.obs.snapshot()
+	if d.quietActive(time.Now()) {
+		return false
+	}
+	if d.obs.observability(time.Now()).storm {
+		return false
+	}
 	if d.commissioning && !d.bluezStale && snap.monitorOK && !snap.tracked {
 		// While commissioning, advertising is the only way the peer can find
 		// the device. It never implies a bond exists yet.

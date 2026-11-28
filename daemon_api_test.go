@@ -10,14 +10,22 @@ import (
 )
 
 type fakeControl struct {
-	status  daemonStatus
-	result  keyResult
-	err     *apiError
-	lastKey string
-	calls   int
+	status     daemonStatus
+	result     keyResult
+	err        *apiError
+	lastKey    string
+	calls      int
+	quiet      int
+	quietCalls int
 }
 
 func (f *fakeControl) Status() daemonStatus { return f.status }
+
+func (f *fakeControl) QuietFor(seconds int) int {
+	f.quietCalls++
+	f.quiet = seconds
+	return seconds
+}
 
 func (f *fakeControl) SendKey(name string) (keyResult, *apiError) {
 	f.calls++
