@@ -109,3 +109,25 @@ func TestMaybeStartAddRemoteReconnectsWhenADBIsOffline(t *testing.T) {
 		}
 	}
 }
+
+// Regression (verified in production 2026-11-29): a single adbCommandLimit
+// (5s) shared across the whole am-start/disconnect/connect/retry sequence let
+// a merely slow `adb connect` (observed ~4s against the real projector)
+// starve the retried am start before it ever ran, surfacing as "context
+// deadline exceeded" with HOGPD_ADB_ADDREMOTE_OK never logged. The sequence
+// must get its own, larger budget (addRemoteSequenceLimit) independent of
+// the per-call adbCommandLimit.
+func TestAddRemoteDeadlineBudgetsTheWholeFourCallSequence(t *testing.T) {
+	now := time.Now()
+	got := addRemoteDeadline(now)
+	if got.Sub(now) != addRemoteSequenceLimit {
+		t.Fatalf("addRemoteDeadline budget = %v, want addRemoteSequenceLimit (%v)", got.Sub(now), addRemoteSequenceLimit)
+	}
+	// A slow `adb connect` close to one full adbCommandLimit must still leave
+	// room for the retried am start that follows it. One adbCommandLimit of
+	// total budget (the old bug) cannot: this is the numeric guardrail.
+	if addRemoteSequenceLimit < 3*adbCommandLimit {
+		t.Fatalf("addRemoteSequenceLimit=%v must cover at least 3 full-length adb calls (adbCommandLimit=%v) after the first fast failure",
+			addRemoteSequenceLimit, adbCommandLimit)
+	}
+}

@@ -18,6 +18,14 @@ import (
 const (
 	adbCommandLimit = 5 * time.Second
 	adbPollInterval = 700 * time.Millisecond
+	// addRemoteSequenceLimit is the total budget for one maybeStartAddRemote
+	// call: up to 4 adb invocations (am start, disconnect, connect, retried am
+	// start), each capped at adbCommandLimit by the min() at every call site.
+	// A single adbCommandLimit here starved the retry after a slow `adb
+	// connect` (~4s observed in the field): the deadline expired mid-sequence
+	// and adbStartAddRemote returned "context deadline exceeded" without ever
+	// reaching the retried am start (verified in production 2026-11-29).
+	addRemoteSequenceLimit = 4 * adbCommandLimit
 )
 
 // adbLogf is the only log sink of the ADB reader. It is a variable so tests
@@ -274,13 +282,21 @@ func (d *daemon) maybeStartAddRemote(now time.Time) {
 		return
 	}
 	target := d.adbTarget
-	deadline := now.Add(adbCommandLimit)
+	deadline := addRemoteDeadline(now)
 	d.addRemoteNextAt = now.Add(addRemoteBackoff)
 	d.mu.Unlock()
 
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	_ = adbStartAddRemote(ctx, target, deadline)
+}
+
+// addRemoteDeadline is the pure budget calculation maybeStartAddRemote uses,
+// isolated so a test can assert the fix without sleeping real wall-clock
+// seconds: the full sequence (am start, disconnect, connect, retried am
+// start) must get addRemoteSequenceLimit, not a single adbCommandLimit.
+func addRemoteDeadline(now time.Time) time.Time {
+	return now.Add(addRemoteSequenceLimit)
 }
 
 // adbDumpCommand reads the UI hierarchy through a device-side temp file.
