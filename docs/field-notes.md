@@ -559,6 +559,35 @@ muriendo tras escribir el XML) y fallo de *handshake* reportado como
 **Sin verificar aún:** el cliente real contra el proyector físico — no se
 ha reconstruido ni desplegado esta versión en HAOS todavía.
 
+## §9.1 — Desplegado y probado contra el proyector real, 29/11/2026 (v0.3.2)
+
+**El cliente nativo SÍ conecta y hace el handshake** (confirmado: subió
+`adbCommandLimit` de 5s a 10s tras ver `read tcp ... i/o timeout` en los
+primeros intentos a 5s; con 10s el patrón de fallo desapareció de los logs).
+**No se pudo demostrar que el ADB nativo complete un alta de extremo a
+extremo contra hardware real en esta sesión** porque, mientras se
+diagnosticaba, la suscripción BLE (`subscribed`) empezó a **oscilar sola**
+entre `true` y `false` en segundos, sin ninguna llamada ADB de por medio
+(los logs no mostraban ninguna línea `HOGPD_ADB_*` durante esos ciclos).
+Esto es un problema **distinto y más profundo** que el del cliente ADB:
+parece ser el mismo `peer_rebond_suspected`/inestabilidad de suscripción ya
+apuntada en otras partes de este documento (reconexiones BLE que no se
+asientan). Se probó desactivar la integración `androidtv` nativa de HA
+(para descartar de una vez el conflicto de sesión concurrente con ADB) y en
+un momento se vio `HOGPD_HOGP_SUBSCRIBED`+`HOGPD_READY_FOR_KEYS`, pero
+`subscribed` volvió a `false` segundos después sin reconexión ni comando
+ADB visible en los logs — no es un efecto estable ni reproducible a
+voluntad, y no se puede concluir que desactivar `androidtv` sea la causa
+ni la cura. `androidtv` se reactivó al terminar la sesión.
+
+**Estado honesto de cierre:** el transporte ADB nativo (§9) es código
+correcto y probado offline, y en producción ya no se cuelga indefinidamente
+(el ajuste de timeout bastó para eso). Pero el objetivo final —mando
+estable y operable desde HA sin intervención— **sigue sin demostrarse
+sostenido en el tiempo**: la suscripción BLE se cae por sí sola de forma
+intermitente, con o sin ADB de por medio. Este es el próximo problema a
+investigar, y es de BlueZ/GATT/Android, no del transporte ADB.
+
 **Vía de emergencia que sigue disponible si el cliente nativo también
 fallara:** usar la integración `androidtv` ya existente para (a) disparar
 `am start -a com.xiaomi.mitv.settings.ADD_REMOTE` vía
