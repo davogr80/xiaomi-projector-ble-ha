@@ -2,7 +2,7 @@
 
 Add-on experimental para **Home Assistant OS de 64 bits (aarch64)**. Se presenta como un mando BLE HID para el Xiaomi MiProjLAS2 y mantiene el servicio activo en segundo plano. Permite enviar teclas verificadas y abrir una ventana de emparejamiento sin reiniciar Home Assistant.
 
-> **Estado actual:** el add-on se construye, arranca y **se ha validado en campo (29-11)**: vínculo, suscripción HID y envío de teclas confirmados reales contra el Xiaomi MiProjLAS2 desde Lovelace de HA. El modo `justworks` sigue sin validar.
+> **Estado actual:** el add-on se construye y arranca en HAOS. **Validado en campo (29-11):** un emparejamiento fresco completa vínculo, suscripción HID y envío de teclas de extremo a extremo. **Sin confirmar:** la reconexión automática tras un reinicio del add-on (el ADB nativo del contenedor es poco fiable, y reconectar a un bond ya existente sin pasar por «Añadir mando» no restaura la suscripción). El modo `justworks` sigue sin validar.
 
 ## Qué ofrece
 
@@ -42,7 +42,7 @@ El add-on requiere acceso al bus Bluetooth y permisos elevados en el host. Es so
 ### Métodos de emparejamiento
 
 - **Passkey:** el proyector muestra un código que una persona debe entregar al daemon cuando se solicite. Es autenticado, pero requiere intervención humana en cada solicitud.
-- **ADB:** abre «Añadir mando» (solo mientras una ventana de alta esté activa) y lee el código de la pantalla automáticamente. Requiere que Android confíe en la clave ADB del add-on. **Validado en campo el 29-11-2026** tras el fix de `adb start-server` (v0.3.0): el bond, la suscripción y el envío de teclas funcionaron de extremo a extremo.
+- **ADB:** abre «Añadir mando» (solo mientras una ventana de alta esté activa) e intenta leer el código de la pantalla automáticamente. Requiere que Android confíe en la clave ADB del add-on. **El emparejamiento fresco se validó en campo el 29-11-2026** (bond+suscripción+teclas de extremo a extremo), pero el cliente ADB nativo del contenedor sigue siendo poco fiable (el handshake se cuelga). Si falla, el PIN se puede leer y entregar manualmente vía `androidtv.adb_command` + `POST /commission/pin` — ver `docs/field-notes.md` §8.
 - **Just Works:** no usa código y crea un vínculo sin autenticación. Su funcionamiento depende de la negociación Bluetooth del proyector; no se ha probado en el hardware real. No usar como método habitual.
 
 ## API local

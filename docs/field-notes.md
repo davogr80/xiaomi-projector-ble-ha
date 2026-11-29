@@ -507,47 +507,58 @@ de los 45 s.
 
 ## §8 — Primer emparejamiento real confirmado en campo, 29/11/2026
 
-**Resultado final: `bonded=true connected=true subscribed=true`, tecla `up`
-enviada y aceptada (`press_accepted=true release_accepted=true`) desde el
-mando Lovelace de HA.** Documentado aquí por si el ciclo ADB vuelve a fallar.
+**Resultado confirmado con bond fresco: `bonded=true connected=true
+subscribed=true`, tecla `up` enviada y aceptada
+(`press_accepted=true release_accepted=true`) desde el mando Lovelace de HA.**
+Documentado aquí por si el ciclo vuelve a fallar.
 
-**Causa raíz del fallo de ADB automático del add-on, encontrada en campo:**
-el cliente `adb` del contenedor no tenía un servidor local (`127.0.0.1:5037`)
-persistente. Cada invocación de `adb` imprimía `daemon not running; starting
-now` y pagaba el coste completo de arrancar el servidor desde cero. Como el
-daemon mata el proceso `adb` con el deadline de `adbCommandLimit`/
-`addRemoteSequenceLimit` (`context.WithTimeout` → SIGKILL), ese kill también
-se llevaba por delante al servidor recién lanzado antes de que terminara de
-independizarse del proceso padre — así que nunca sobrevivía a la siguiente
-llamada. Resultado observado: `adb connect` se colgaba los 5 s completos y
-expiraba con `context deadline exceeded`, indefinidamente, aunque el puerto
-TCP 5555 del proyector estuviera abierto y alcanzable (confirmado con `nc`).
+**Causa raíz real del fallo de ADB automático del add-on — SIN confirmar
+arreglada.** El cliente `adb` nativo (paquete `android-tools` de Alpine)
+dentro del contenedor es poco fiable contra este proyector concreto: el
+`connect` se cuelga 5s completos y expira (`context deadline exceeded`),
+aunque el puerto TCP 5555 esté abierto y alcanzable (confirmado con `nc`).
+Se probó la hipótesis de que el servidor local `adb` (127.0.0.1:5037) no
+persistía entre llamadas (`daemon not running; starting now` en casi cada
+intento) y que el deadline del daemon mataba también al servidor recién
+arrancado; **se añadió `adb start-server` en `run.sh` (v0.3.0) pero el
+colgado persistió igual tras el fix**, así que esa no era la causa completa.
+Descartado también: presión de memoria del host (6 GB libres, `free -m`
+verificado). La diferencia observada es que la integración `androidtv`
+nativa de HA (biblioteca Python `adb-shell`, sin binario `adb` nativo ni
+servidor local) **sí completa el handshake de forma fiable** contra el mismo
+dispositivo — apunta a un problema del propio binario `android-tools`/Alpine
+en este entorno, no de la lógica de orquestación del daemon. Una solución
+robusta probablemente requiere sustituir las llamadas al binario `adb` por
+una implementación nativa en Go del protocolo ADB (trabajo pendiente, fuera
+de alcance de esta sesión).
 
-**Fix (v0.3.0):** `run.sh` ejecuta `adb start-server` una sola vez al
-arrancar el add-on, fuera de cualquier invocación con deadline, para que el
-servidor quede corriendo de forma estable antes de que el daemon haga su
-primera llamada.
+**Vía de emergencia demostrada y documentada mientras el ADB nativo no sea
+fiable:** usar la integración `androidtv` ya existente para (a) disparar
+`am start -a com.xiaomi.mitv.settings.ADD_REMOTE` vía
+`androidtv.adb_command`, (b) leer el PIN en pantalla con el mismo
+`adbDumpCommand` de uiautomator que usa el daemon, y (c) entregarlo vía
+`POST /commission/pin` (nuevo `rest_command.hogpd_commission_pin`).
 
-**Cómo se diagnosticó sin acceso a shell dentro del contenedor:** la
-integración `androidtv` nativa de HA (`media_player.android_tv_192_168_1_199`)
-mantiene su propia conexión ADB persistente y funcional al mismo proyector —
-se usó para (a) descartar que el problema fuera del lado Android/proyector
-(el ADB de HA sí completaba el handshake), y (b) como vía de emergencia para
-leer el PIN en pantalla (`androidtv.adb_command` con el mismo
-`adbDumpCommand` de uiautomator que usa el daemon) y entregarlo manualmente
-vía `POST /commission/pin` mientras el fix de `adb start-server` no estaba
-desplegado aún. Se descartó la hipótesis inicial de "conflicto de sesión ADB
-entre `androidtv` y hogpd" (desactivar `androidtv` no cambió el síntoma).
+**Reconexión a un bond ya existente sin pasar por «Añadir mando»: no
+subscribe.** Tras reiniciar el add-on con un bond ya existente, BlueZ
+reconecta (`connected=true`) pero Android no vuelve a escribir el CCCD de
+suscripción del informe HID (`subscribed` se queda en `false`
+indefinidamente) salvo que se abra «Añadir mando» de nuevo. Cada reinicio del
+add-on recrea el servidor GATT en memoria desde cero, reseteando el estado
+del CCCD a "no suscrito"; Android, que recuerda el bond, no repite la
+escritura de suscripción por sí solo sin el asistente de alta. Pendiente:
+decidir si esto requiere reemparejar siempre tras cada reinicio del add-on,
+o si hay una forma de forzar la resuscripción (p. ej. indicación
+`Service Changed`).
 
 **Hallazgo colateral:** `hassio.addon_stdin` **no llega** al daemon en este
 add-on (s6 no hereda el stdin del contenedor al servicio `legacy-services`),
 confirmando lo que ya advertía este documento como "no verificado dentro de
-HAOS". `POST /commission/pin` (vía `rest_command` nuevo
-`hogpd_commission_pin`) es la vía fiable para entregar el PIN desde HA Core.
+HAOS". `POST /commission/pin` es la vía fiable para entregar el PIN desde
+HA Core.
 
 **Vínculo asimétrico observado una vez:** tras un primer intento de PIN que
 pudo llegar tarde a una ventana ya cerrada, nuevas conexiones se cortaban
 inmediatamente (`LINK DISCONNECTED reason=0x13`) sin siquiera pedir PIN. Se
 resolvió con `bluetoothctl remove <peer>` en la Pi (sin tocar nada en el
-proyector) y reemparejando de cero. No confirmado si esto era necesario o
-coincidencia con el reinicio del add-on que siguió.
+proyector) y reemparejando de cero.
