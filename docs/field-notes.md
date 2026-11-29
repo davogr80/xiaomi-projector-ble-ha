@@ -588,6 +588,48 @@ sostenido en el tiempo**: la suscripción BLE se cae por sí sola de forma
 intermitente, con o sin ADB de por medio. Este es el próximo problema a
 investigar, y es de BlueZ/GATT/Android, no del transporte ADB.
 
+## §9.2 — Causa de la inestabilidad de suscripción: aislada, no es del daemon (29/11/2026)
+
+**Hipótesis descartada con prueba limpia:** la integración `bluetooth`
+nativa de Home Assistant (`config_entry 01KD3ZCQQ0A95JX51GA4CXXFHA`, mismo
+adaptador `hci0`) se desactivó por completo durante 83 s de observación
+continua: cero desconexiones, generación de enlace estable. Parecía
+confirmar el conflicto de recursos... pero el siguiente ciclo de prueba reveló
+el error de interpretación: el `MGMT_DISCONNECT`/`LOCAL_DISCONNECT_COMMAND`
+que parecía venir de un tercero era en realidad **mi propio comando manual
+`bluetoothctl disconnect`** emitido para forzar una reconexión de prueba —
+no un proceso externo. `bluetooth` se reactivó al no encontrar más evidencia
+que la respaldara.
+
+**Causa real observada:** tras ese `bluetoothctl disconnect` manual +
+reapertura de «Añadir mando», Android entró en un ciclo rápido de
+`LINK CONNECTED → SMP PAIRING_REQUEST → DISCONNECTED reason=0x13` repetido
+varias veces en segundos (generación 3→4→5→6) antes de **rendirse y dejar
+de reintentar** (quedó en `connected=false` estable, sin más intentos, el
+resto de la ventana de observación). Esto coincide con lo que §7.9 y otras
+partes de este documento ya apuntaban: el re-pairing de Android sobre un
+bond ya existente, disparado por «Añadir mando», es intrínsecamente
+inestable en este firmware concreto (Android 6.0.1, MiProjLAS2) —
+**no es un bug del daemon ni del transporte ADB**, es un comportamiento del
+propio Android/BlueZ reconectando.
+
+**No verificado en esta sesión (requiere intervención visual del
+proyector, pospuesto sin respuesta del usuario):** si un **reemparejamiento
+completo desde cero** (`bluetoothctl remove` + nuevo PIN) con todos los
+fixes de esta sesión ya desplegados (ADB nativo + timeout 10s + fixes de
+ventana) es consistentemente estable, tal como lo fue una vez al principio
+de la sesión. Es la prueba pendiente más informativa para la próxima vez.
+
+**Recomendación práctica para David:** si el mando deja de responder
+(`subscribed: false` persistente), **no intentes forzar una reconexión
+repetida con «Añadir mando»** sobre el bond existente — parece empeorarlo
+(ciclo de pairing que acaba rindiéndose). En su lugar: `bluetoothctl remove
+44:D5:F2:45:05:98` en la Pi y reemparejar de cero con `POST
+/commission/start` (`pairing_method: adb` o `passkey`) + el PIN que
+aparezca en pantalla (vía `POST /commission/pin` si el ADB nativo no lo
+captura solo). El bond fresco demostró funcionar de extremo a extremo
+sin intervención manual, como se vio al principio de esta sesión.
+
 **Vía de emergencia que sigue disponible si el cliente nativo también
 fallara:** usar la integración `androidtv` ya existente para (a) disparar
 `am start -a com.xiaomi.mitv.settings.ADD_REMOTE` vía
