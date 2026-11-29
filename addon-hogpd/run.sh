@@ -15,19 +15,19 @@ if bashio::config.has_value 'token'; then
     export HOGPD_TOKEN
 fi
 
-set -- --mode daemon --ha-addon --api "${API}"
+set -- --mode daemon --ha-addon --api "${API}" --passkey-fifo /run/hogpd-passkey.fifo
+if bashio::config.has_value 'adb_target'; then
+    ADB_TARGET="$(bashio::config 'adb_target')"
+    umask 077
+    mkdir -p /data/.android
+    chmod 0700 /data/.android
+    export HOME=/data
+    set -- "$@" --adb-target="${ADB_TARGET}"
+fi
 if bashio::config.true 'commission'; then
     WINDOW="$(bashio::config 'commission_window')"
     PAIRING_METHOD="$(bashio::config 'pairing_method')"
-    set -- "$@" --commission --pairing-method="${PAIRING_METHOD:-passkey}" --commission-window "${WINDOW}m" --passkey-fifo /run/hogpd-passkey.fifo
-    if [ "$PAIRING_METHOD" = "adb" ]; then
-        ADB_TARGET="$(bashio::config 'adb_target')"
-        umask 077
-        mkdir -p /data/.android
-        chmod 0700 /data/.android
-        export HOME=/data
-        set -- "$@" --adb-target="${ADB_TARGET}"
-    fi
+    set -- "$@" --commission --pairing-method="${PAIRING_METHOD:-passkey}" --commission-window "${WINDOW}m"
     bashio::log.warning "HOGPD_COMMISSION habilitado por options: ventana explícita de ${WINDOW} min"
 fi
 

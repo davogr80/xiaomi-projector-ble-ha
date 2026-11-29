@@ -268,7 +268,7 @@ func adbStartAddRemote(ctx context.Context, target string, deadline time.Time) e
 // slow ADB call cannot overlap a second one.
 func (d *daemon) maybeStartAddRemote(now time.Time) {
 	d.mu.Lock()
-	if d.adbTarget == "" || !d.advertising || d.connected || d.bluezStale ||
+	if d.adbTarget == "" || !d.commissioning || !d.advertising || d.connected || d.bluezStale ||
 		d.quietActive(now) || now.Before(d.addRemoteNextAt) {
 		d.mu.Unlock()
 		return

@@ -1,7 +1,7 @@
-name: "HOGP Daemon Xiaomi (provisional)"
+name: "Mando Bluetooth Xiaomi (HOGP)"
 version: "0.2.7"
 slug: "hogpd"
-description: "PROVISIONAL Y SIN VALIDAR EN CAMPO: mando HOGP persistente para el proyector Xiaomi MiProjLAS2; API loopback /state, /key y /quiet. Requiere vínculo existente o ventana --commission explícita."
+description: "Mando BLE HID para Xiaomi MiProjLAS2: flechas, volumen y menú; alta Passkey, ADB o Just Works. Experimental, sin validar en campo: reconexión ADB y Just Works."
 url: "https://github.com/davogr80/xiaomi-projector-ble-ha"
 arch:
   - aarch64

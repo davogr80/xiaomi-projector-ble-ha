@@ -88,8 +88,10 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	run := readRepoFile(t, "addon-hogpd/run.sh")
 	requireMatch(t, run, `^#!/command/with-contenv bashio\n`, "intérprete s6 con Bashio")
 	requireMatch(t, run, `bashio::config\.require 'peer'`, "peer obligatorio")
-	requireMatch(t, run, `--mode daemon --ha-addon`, "validación HCI en modo daemon del add-on")
-	requireMatch(t, run, `--api "\$\{API\}"`, "API desde options")
+	// --passkey-fifo siempre se pasa al daemon para que POST /commission/start
+	// en caliente con pairing_method="passkey" o "adb" pueda crear el FIFO 0600
+	// aunque el add-on arrancara con commission: false.
+	requireMatch(t, run, `--mode daemon --ha-addon --api "\$\{API\}" --passkey-fifo /run/hogpd-passkey\.fifo`, "FIFO disponible también para ventanas en caliente")
 	// --commission solo puede aparecer dentro del condicional explícito.
 	if regexp.MustCompile(`(?m)^\s*exec .*--commission`).MatchString(run) {
 		t.Fatal("run.sh no debe activar --commission fuera del condicional")
@@ -103,6 +105,7 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	requireMatch(t, run, `bashio::config 'adb_target'`, "destino ADB desde options")
 	requireMatch(t, run, `export HOME=/data`, "clave ADB persistente bajo HOME del add-on")
 	requireMatch(t, run, `--adb-target="\$\{ADB_TARGET\}"`, "destino ADB enviado al daemon")
+	requireMatch(t, run, `(?m)^if bashio::config\.has_value 'adb_target'; then\n(?: {4}[^\n]*\n)* {4}set -- "\$@" --adb-target="\$\{ADB_TARGET\}"\nfi\nif bashio::config\.true 'commission'; then`, "adb_target disponible aunque commission:false para POST /commission/start")
 	requireMatch(t, run, `if bashio::config\.has_value 'token'; then`, "token opcional")
 	// s6 da /dev/null al servicio. Reabrir /proc/1/fd/0 para recuperar el
 	// stdin del contenedor no está probado dentro de HAOS y añade una vía de
@@ -128,9 +131,11 @@ func TestAddonBuildScriptMatchesDocumentedBuild(t *testing.T) {
 	requireMatch(t, build, `cp \.build/hogp-local-pair "\$here/hogpd-local-pair"`, "staging en la carpeta del add-on")
 
 	readme := readRepoFile(t, "addon-hogpd/README.md")
-	requireMatch(t, readme, `(?i)sin probar contra hardware real`, "aviso de no probado")
-	requireMatch(t, readme, `uiautomator dump /dev/stdout`, "lectura ADB sin fichero temporal")
-	requireMatch(t, readme, `una autorización única`, "prerrequisito de confianza ADB explícito")
-	requireMatch(t, readme, `--check-host`, "Paso 0")
-	requireMatch(t, readme, `HOST_MGMT_OK`, "resultado esperado del Paso 0")
+	requireMatch(t, readme, `(?i)(sin probar contra hardware real|no se ha probado en (el )?hardware real)`, "aviso de métodos sin validación de campo")
+	requireMatch(t, readme, `(?i)commission: false`, "uso normal sin ventana de alta al arrancar")
+	requireMatch(t, readme, `(?i)commission: true`, "ventana de alta al arrancar")
+	requireMatch(t, readme, `POST /commission/start`, "ventana de alta en caliente")
+	requireMatch(t, readme, `POST /key`, "API de teclas")
+	requireMatch(t, readme, `adb_target`, "configuración de ADB")
+	requireMatch(t, readme, `(?i)mando.*lovelace|lovelace.*mando`, "nota sobre el mando de HA")
 }

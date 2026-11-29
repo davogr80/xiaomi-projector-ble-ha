@@ -85,6 +85,58 @@ class HAQuietExampleTests(unittest.TestCase):
             {"status": 200, "content": {"quiet_seconds": 88, "quiet_mgmt_withdrawal": "confirmed"}},
         ])
 
+    def test_remote_example_has_all_original_buttons_and_safe_actions(self):
+        remote_file = Path(__file__).parent / "addon-hogpd/ha-remote.example.yaml"
+        remote_cfg = yaml.load(remote_file.read_text(), Loader=ExampleLoader)
+
+        commands = remote_cfg["rest_command"]
+        self.assertEqual(commands["hogpd_key"]["url"], "http://127.0.0.1:8765/key")
+        self.assertEqual(commands["hogpd_key"]["method"], "POST")
+        self.assertEqual(commands["hogpd_key"]["content_type"], "application/json")
+        self.assertEqual(commands["hogpd_key"]["headers"], {"X-Hogpd-Token": "hogpd_token"})
+        payload_tpl = self.jinja.from_string(commands["hogpd_key"]["payload"])
+        for key in ("up", "down", "left", "right", "select", "menu", "volume_up", "volume_down"):
+            self.assertEqual(json.loads(payload_tpl.render(key=key)), {"name": key})
+
+        self.assertEqual(commands["hogpd_commission_start"]["url"], "http://127.0.0.1:8765/commission/start")
+        self.assertEqual(commands["hogpd_commission_start"]["method"], "POST")
+        commission_tpl = self.jinja.from_string(commands["hogpd_commission_start"]["payload"])
+        self.assertEqual(
+            json.loads(commission_tpl.render(pairing_method="adb", window_seconds=300)),
+            {"pairing_method": "adb", "window_seconds": 300},
+        )
+
+        scripts = remote_cfg["script"]
+        remote_script = scripts["proyector_mando"]
+        options = remote_script["fields"]["boton"]["selector"]["select"]["options"]
+        self.assertEqual(
+            options,
+            [
+                "power_on",
+                "power_off",
+                "up",
+                "down",
+                "left",
+                "right",
+                "select",
+                "back",
+                "home",
+                "menu",
+                "volume_up",
+                "volume_down",
+            ],
+        )
+
+        section = remote_cfg["lovelace_section"]
+        self.assertEqual(section["type"], "grid")
+        grid_cards = section["cards"][2]["cards"]
+        button_actions = {c["name"]: c["tap_action"]["data"]["variables"]["boton"] for c in grid_cards}
+        self.assertEqual(
+            set(button_actions.values()),
+            set(options),
+        )
+
+
 
 if __name__ == "__main__":
     unittest.main()

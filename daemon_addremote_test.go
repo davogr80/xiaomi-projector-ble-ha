@@ -17,6 +17,7 @@ func TestMaybeStartAddRemoteAfterAdvertisingWithoutLink(t *testing.T) {
 	d := &daemon{
 		adbTarget:       target,
 		advertising:     true,
+		commissioning:   true,
 		connected:       false,
 		addRemoteNextAt: time.Now().Add(-time.Second),
 	}
@@ -39,25 +40,28 @@ func TestMaybeStartAddRemoteAfterAdvertisingWithoutLink(t *testing.T) {
 
 func TestMaybeStartAddRemoteRespectsLinkAndWindowState(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		connected   bool
-		advertising bool
-		quiet       bool
-		stale       bool
-		target      string
-		future      bool
+		name          string
+		commissioning bool
+		connected     bool
+		advertising   bool
+		quiet         bool
+		stale         bool
+		target        string
+		future        bool
 	}{
-		{"already_connected", true, true, false, false, "10.23.4.5:5555", false},
-		{"not_advertising", false, false, false, false, "10.23.4.5:5555", false},
-		{"quiet_window", false, true, true, false, "10.23.4.5:5555", false},
-		{"bluez_restarted", false, true, false, true, "10.23.4.5:5555", false},
-		{"no_adb_target", false, true, false, false, "", false},
-		{"before_delay", false, true, false, false, "10.23.4.5:5555", true},
+		{"already_connected", true, true, true, false, false, "10.23.4.5:5555", false},
+		{"not_advertising", true, false, false, false, false, "10.23.4.5:5555", false},
+		{"not_commissioning", false, false, true, false, false, "10.23.4.5:5555", false},
+		{"quiet_window", true, false, true, true, false, "10.23.4.5:5555", false},
+		{"bluez_restarted", true, false, true, false, true, "10.23.4.5:5555", false},
+		{"no_adb_target", true, false, true, false, false, "", false},
+		{"before_delay", true, false, true, false, false, "10.23.4.5:5555", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := stubADB(t, adbReply{output: []byte("ok\n")})
 			d := &daemon{
 				adbTarget:       tc.target,
+				commissioning:   tc.commissioning,
 				advertising:     tc.advertising,
 				connected:       tc.connected,
 				bluezStale:      tc.stale,
@@ -81,7 +85,7 @@ func TestMaybeStartAddRemoteReconnectsWhenADBIsOffline(t *testing.T) {
 		adbReply{output: []byte("connected to " + target + "\n")},
 		adbReply{output: []byte("Starting: Intent { act=com.xiaomi.mitv.settings.ADD_REMOTE }\n")},
 	)
-	d := &daemon{adbTarget: target, advertising: true, addRemoteNextAt: time.Now().Add(-time.Second)}
+	d := &daemon{adbTarget: target, commissioning: true, advertising: true, addRemoteNextAt: time.Now().Add(-time.Second)}
 	d.maybeStartAddRemote(time.Now())
 
 	want := []string{
