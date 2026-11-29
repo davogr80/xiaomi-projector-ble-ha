@@ -532,12 +532,39 @@ robusta probablemente requiere sustituir las llamadas al binario `adb` por
 una implementación nativa en Go del protocolo ADB (trabajo pendiente, fuera
 de alcance de esta sesión).
 
-**Vía de emergencia demostrada y documentada mientras el ADB nativo no sea
-fiable:** usar la integración `androidtv` ya existente para (a) disparar
+## §9 — Cliente ADB nativo en Go (v0.3.1), 29/11/2026
+
+El cliente `adb` de Alpine (android-tools) se retira por completo. Nuevo
+`adb_native.go`: implementación directa en Go del protocolo wire de ADB
+(CNXN → AUTH RSA-SIGN(PKCS#1v1.5, SHA1) → OPEN "shell:<cmd>" →
+WRTE/OKAY* → CLSE), sin subproceso, sin servidor `adb` local, una conexión
+TCP fresca por llamada. Lee la clave ya autorizada en
+`/data/.android/adbkey` (la misma que el binario CLI usaba); no genera
+claves nuevas. `run.sh` ya no instala ni arranca nada relacionado con `adb`.
+
+**Por qué:** el binario nativo seguía colgándose tras el fix de
+`adb start-server` (§8) incluso con el servidor local ya corriendo —
+descartada presión de memoria. La integración `androidtv` de HA (biblioteca
+Python `adb-shell`, mismo protocolo, sin binario) nunca tuvo ese problema;
+esto confirma que el fallo estaba en el binario/empaquetado `android-tools`
+de este Alpine concreto, no en la lógica de reconexión del daemon.
+
+**Validado offline:** `adb_native_test.go` levanta un adbd simulado en TCP
+local (`127.0.0.1:0`) que ejercita el protocolo real de extremo a extremo
+(CNXN/AUTH/OPEN/WRTE/CLSE) contra una clave RSA de usar y tirar, sin
+verificar la firma (eso ya lo cubre la librería estándar de Go). Cubre: el
+camino feliz, salida parcial antes de CLSE (el caso real de uiautomator
+muriendo tras escribir el XML) y fallo de *handshake* reportado como
+"device offline" para no romper el reintento `adbReconnect` existente.
+**Sin verificar aún:** el cliente real contra el proyector físico — no se
+ha reconstruido ni desplegado esta versión en HAOS todavía.
+
+**Vía de emergencia que sigue disponible si el cliente nativo también
+fallara:** usar la integración `androidtv` ya existente para (a) disparar
 `am start -a com.xiaomi.mitv.settings.ADD_REMOTE` vía
 `androidtv.adb_command`, (b) leer el PIN en pantalla con el mismo
 `adbDumpCommand` de uiautomator que usa el daemon, y (c) entregarlo vía
-`POST /commission/pin` (nuevo `rest_command.hogpd_commission_pin`).
+`POST /commission/pin` (`rest_command.hogpd_commission_pin`).
 
 **Reconexión a un bond ya existente sin pasar por «Añadir mando»: no
 subscribe.** Tras reiniciar el add-on con un bond ya existente, BlueZ

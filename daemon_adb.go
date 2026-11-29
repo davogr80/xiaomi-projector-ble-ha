@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -313,33 +312,6 @@ func addRemoteDeadline(now time.Time) time.Time {
 const adbDumpCommand = `umask 077; d=$(mktemp /data/local/tmp/hogpd-pin.XXXXXX 2>/dev/null) || d=/data/local/tmp/hogpd-pin.$$; ` +
 	`trap 'rm -f -- "$d"' EXIT; trap 'exit 1' HUP INT TERM; : > "$d" || exit 1; ` +
 	`uiautomator dump "$d" >/dev/null 2>&1; cat "$d" 2>/dev/null; exit 0`
-
-func runADB(ctx context.Context, timeout time.Duration, args ...string) ([]byte, error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "adb", args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
-	if err != nil {
-		// stdout is returned alongside the error on purpose: on Android 6 the
-		// dump command can exit non-zero after cat already printed a complete
-		// hierarchy (the system kills uiautomator after writing the file). The
-		// caller parses what arrived and clears the buffer afterwards.
-		// adb's stderr is the only place that says *why* it failed
-		// ("unauthorized", "device offline", "connection refused"...). It is
-		// not secret, and dropping it left every field attempt blind.
-		detail := adbSanitize(stderr.String())
-		if detail == "" {
-			detail = adbSanitize(err.Error())
-		}
-		if cmdCtx.Err() != nil {
-			detail = strings.TrimSpace(detail + " (timeout " + timeout.String() + ")")
-		}
-		return output, fmt.Errorf("ADB command failed: %s", detail)
-	}
-	return output, nil
-}
 
 // readPasskeyADB connects only to the configured target and polls UIAutomator
 // until the pairing deadline. On the MiProjLAS2 the hierarchy has to go through

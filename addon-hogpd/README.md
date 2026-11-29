@@ -42,7 +42,7 @@ El add-on requiere acceso al bus Bluetooth y permisos elevados en el host. Es so
 ### Métodos de emparejamiento
 
 - **Passkey:** el proyector muestra un código que una persona debe entregar al daemon cuando se solicite. Es autenticado, pero requiere intervención humana en cada solicitud.
-- **ADB:** abre «Añadir mando» (solo mientras una ventana de alta esté activa) e intenta leer el código de la pantalla automáticamente. Requiere que Android confíe en la clave ADB del add-on. **El emparejamiento fresco se validó en campo el 29-11-2026** (bond+suscripción+teclas de extremo a extremo), pero el cliente ADB nativo del contenedor sigue siendo poco fiable (el handshake se cuelga). Si falla, el PIN se puede leer y entregar manualmente vía `androidtv.adb_command` + `POST /commission/pin` — ver `docs/field-notes.md` §8.
+- **ADB:** abre «Añadir mando» (solo mientras una ventana de alta esté activa) y lee el código de la pantalla con un **cliente ADB nativo en Go** (sin binario `adb`, sin servidor local — ver `docs/field-notes.md` §9). Requiere que Android confíe en la clave ADB ya persistida en `/data/.android/adbkey`. **El emparejamiento fresco se validó en campo el 29-11-2026 con el binario `adb` de Alpine** (bond+suscripción+teclas de extremo a extremo); el cliente nativo que lo sustituye **aún no se ha probado contra el proyector real**, solo con un adbd simulado en tests. Si falla, el PIN se puede leer y entregar manualmente vía `androidtv.adb_command` + `POST /commission/pin` — ver `docs/field-notes.md` §8.
 - **Just Works:** no usa código y crea un vínculo sin autenticación. Su funcionamiento depende de la negociación Bluetooth del proyector; no se ha probado en el hardware real. No usar como método habitual.
 
 ## API local

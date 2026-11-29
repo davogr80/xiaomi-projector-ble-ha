@@ -12,16 +12,11 @@ import (
 )
 
 func TestRequestPasskeyUsesADBForSelectedMethod(t *testing.T) {
-	dir := t.TempDir()
-	adbPath := filepath.Join(dir, "adb")
-	script := `#!/bin/sh
-if [ "$1" = "connect" ]; then exit 0; fi
-printf '%s' '<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>'
-`
-	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
+	captureADBLogs(t)
+	stubADB(t,
+		adbReply{output: []byte("connected to 10.23.4.5:5555\n")},
+		adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>`)},
+	)
 
 	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
 	d := &daemon{adbTarget: "10.23.4.5:5555", commissionUntil: time.Now().Add(time.Minute), commissioning: true}
@@ -39,16 +34,8 @@ printf '%s' '<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>'
 }
 
 func TestRequestPasskeyRejectsADBOutsideCommissionWindow(t *testing.T) {
-	dir := t.TempDir()
-	adbPath := filepath.Join(dir, "adb")
-	script := `#!/bin/sh
-if [ "$1" = "connect" ]; then exit 0; fi
-printf '%s' '<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>'
-`
-	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
+	captureADBLogs(t)
+	stubADB(t, adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>`)})
 	peer := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
 	d := &daemon{adbTarget: "10.23.4.5:5555"}
 	a := &commissionAgent{d: d, peer: peer, adbPasskey: true}

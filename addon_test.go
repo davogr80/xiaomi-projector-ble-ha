@@ -71,7 +71,10 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	requireMatch(t, dockerfile, `(?m)^ARG BUILD_VERSION=`+regexp.QuoteMeta(daemonVersion)+`$`, "versión por defecto para Docker")
 	requireMatch(t, dockerfile, `grep -Fxq "const daemonVersion = \\"\$\{BUILD_VERSION\}\\"" daemon_runtime\.go`, "versión del código remoto")
 	requireMatch(t, dockerfile, `(?m)^RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build`, "build arm64 en el builder")
-	requireMatch(t, dockerfile, `(?m)^RUN apk add --no-cache android-tools$`, "herramientas ADB en la imagen")
+	requireMatch(t, dockerfile, `(?m)^# android-tools.*retirado`, "nota de retirada del binario adb (sustituido por el cliente nativo en Go)")
+	if regexp.MustCompile(`(?m)^RUN apk add --no-cache android-tools$`).MatchString(dockerfile) {
+		t.Fatal("android-tools ya no debe instalarse: el cliente ADB es nativo en Go (adb_native.go)")
+	}
 	requireMatch(t, dockerfile, `(?m)^COPY --from=builder /out/hogpd-local-pair /usr/bin/hogpd$`, "COPY del binario compilado")
 	requireMatch(t, dockerfile, `(?m)^COPY run\.sh /etc/services\.d/hogpd/run$`, "COPY de run.sh")
 	requireMatch(t, dockerfile, `(?m)^COPY finish\.sh /etc/services\.d/hogpd/finish$`, "COPY de finish.sh")
@@ -106,7 +109,6 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	requireMatch(t, run, `export HOME=/data`, "clave ADB persistente bajo HOME del add-on")
 	requireMatch(t, run, `--adb-target="\$\{ADB_TARGET\}"`, "destino ADB enviado al daemon")
 	requireMatch(t, run, `(?m)^if bashio::config\.has_value 'adb_target'; then\n(?: {4}[^\n]*\n)* {4}set -- "\$@" --adb-target="\$\{ADB_TARGET\}"\n(?: {4}[^\n]*\n)*fi\nif bashio::config\.true 'commission'; then`, "adb_target disponible aunque commission:false para POST /commission/start")
-	requireMatch(t, run, `adb start-server`, "servidor adb arrancado una sola vez, desacoplado del timeout del daemon")
 	requireMatch(t, run, `if bashio::config\.has_value 'token'; then`, "token opcional")
 	// s6 da /dev/null al servicio. Reabrir /proc/1/fd/0 para recuperar el
 	// stdin del contenedor no está probado dentro de HAOS y añade una vía de

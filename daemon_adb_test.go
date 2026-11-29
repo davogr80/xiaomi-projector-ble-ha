@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -109,48 +108,6 @@ func TestValidateADBTargetRequiresPrivateIPv4AndValidPort(t *testing.T) {
 	}
 }
 
-func TestReadPasskeyADBConnectsAndDumpsThroughDeviceFile(t *testing.T) {
-	dir := t.TempDir()
-	callsPath := filepath.Join(dir, "calls")
-	adbPath := filepath.Join(dir, "adb")
-	script := `#!/bin/sh
-printf '%s\n' "$*" >> "$ADB_TEST_CALLS"
-if [ "$1" = "connect" ]; then exit 0; fi
-printf '%s' '<?xml version="1.0"?><hierarchy><node text="012345"/></hierarchy>\nUI hierarchy dumped to: /dev/stdout\n'
-`
-	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-	t.Setenv("ADB_TEST_CALLS", callsPath)
-
-	got, err := readPasskeyADB("10.23.4.5:5555", 2*time.Second, nil)
-	if err != nil || got != 12345 {
-		t.Fatalf("passkey=%d err=%v, want 12345", got, err)
-	}
-	calls, err := os.ReadFile(callsPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(calls)
-	if !strings.Contains(text, "connect 10.23.4.5:5555") {
-		t.Fatalf("ADB did not connect to the configured target: %q", text)
-	}
-	// `uiautomator dump /dev/stdout` does not work on the projector's Android
-	// 6.0.1: the dump must go to a device file that is cat'ed and removed.
-	if strings.Contains(text, "dump /dev/stdout") {
-		t.Fatalf("the Android 6 dump workaround regressed to /dev/stdout: %q", text)
-	}
-	for _, want := range []string{"uiautomator dump", "cat ", "rm -f "} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("dump command is missing %q: %q", want, text)
-		}
-	}
-	if strings.Contains(text, "012345") {
-		t.Fatal("passkey must never be placed in an ADB command argument")
-	}
-}
-
 // On the MiProjLAS2, uiautomator writes the XML and is then killed, so adb can
 // exit non-zero with a complete hierarchy on stdout. That must be a success,
 // not a discarded dump.
@@ -170,31 +127,6 @@ func TestReadPasskeyADBAcceptsHierarchyWithNonZeroExit(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "HOGPD_ADB_DUMP_FAILED") {
 		t.Fatalf("a non-zero exit with a hierarchy must not be a failed dump:\n%s", logs.String())
-	}
-}
-
-// The Android 6 dump exits "Killed" (137) after writing the XML. runADB must
-// hand that stdout back, otherwise the workaround is dead outside the stub
-// runner: the caller is the only place allowed to parse and clear it.
-func TestRunADBKeepsStdoutWhenTheCommandExitsNonZero(t *testing.T) {
-	dir := t.TempDir()
-	adbPath := filepath.Join(dir, "adb")
-	script := "#!/bin/sh\nprintf '%s' '<hierarchy><node text=\"012345\"/></hierarchy>'\nexit 137\n"
-	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir)
-
-	output, err := runADB(context.Background(), time.Second, "-s", "10.23.4.5:5555", "shell", adbDumpCommand)
-	if err == nil {
-		t.Fatal("a non-zero exit must still return an error")
-	}
-	if !strings.Contains(string(output), "<hierarchy") {
-		t.Fatalf("runADB discarded the hierarchy written before the kill: %q", output)
-	}
-	passkey, err := parseAndroidPasskeyXML(output)
-	if err != nil || passkey != 12345 {
-		t.Fatalf("passkey=%d err=%v, want 12345 from the partial stdout", passkey, err)
 	}
 }
 
@@ -559,18 +491,29 @@ func TestADBReconnectDoesNotClaimSuccessWhenDisconnectFails(t *testing.T) {
 	}
 }
 
-func TestRunADBReportsStderrDiagnostic(t *testing.T) {
-	dir := t.TempDir()
-	adbPath := filepath.Join(dir, "adb")
-	script := "#!/bin/sh\necho 'adb: device offline' >&2\nexit 1\n"
-	if err := os.WriteFile(adbPath, []byte(script), 0o700); err != nil {
+// A failed handshake (unreachable target, or a key the device no longer
+// trusts) must surface a diagnostic containing "device offline" so
+// adbDeviceOffline() still triggers the disconnect/connect/retry path.
+func TestNativeADBShellReportsDeviceOfflineOnHandshakeFailure(t *testing.T) {
+	writeTestADBKey(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir)
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		conn.Close() // slam the connection shut right after CNXN, before AUTH
+	}()
 
-	_, err := runADB(context.Background(), time.Second, "-s", "10.23.4.5:5555", "shell", "true")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err = nativeADBShell(ctx, ln.Addr().String(), "true")
 	if err == nil || !strings.Contains(err.Error(), "device offline") {
-		t.Fatalf("err=%v, stderr diagnostic was discarded", err)
+		t.Fatalf("err=%v, want it to contain %q", err, "device offline")
 	}
 }
 

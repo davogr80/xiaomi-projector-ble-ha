@@ -1,6 +1,6 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:3.20
 ARG GO_BUILD_IMAGE=golang:1.26-alpine
-ARG BUILD_VERSION=0.3.0
+ARG BUILD_VERSION=0.3.1
 # Supervisor usa esta carpeta (addon-hogpd/) como contexto de build, no la raiz
 # del repo, asi que el codigo Go no esta disponible por COPY local. Por eso el
 # builder clona el propio repo de GitHub en build-time y compila desde ahi.
@@ -29,7 +29,10 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -trimpath -buil
 # --- imagen final del add-on ---
 FROM ${BUILD_FROM}
 ARG BUILD_VERSION
-RUN apk add --no-cache android-tools
+# android-tools (binario adb de Alpine) retirado: el cliente ADB nativo en Go
+# (adb_native.go) reemplaza el binario subprocesado, que resultó poco fiable
+# en este contenedor (handshake colgado pese a tener servidor local
+# persistente; ver docs/field-notes.md §8, 2026-11-29).
 
 ENV DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 
