@@ -486,6 +486,10 @@ func TestADBDeviceOfflineDetectionIsSpecific(t *testing.T) {
 		{"ADB command failed: error: device offline", true},
 		{"adb: device not found", true},
 		{"adb: device '192.0.2.99:5555' not found", true},
+		{`adb: device "192.0.2.99:5555" not found`, true},
+		{"adb: no devices/emulators found", true},
+		{"adb: no device/emulator found", true},
+		{"adb: device unauthorized: pin file not found", false},
 		{"ADB command failed: adb: unauthorized", false},
 		{"ADB command failed: connection refused (timeout 5s)", false},
 	} {

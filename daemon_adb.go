@@ -170,18 +170,24 @@ func adbConnectRefusal(output []byte) string {
 	return ""
 }
 
-// Both a stale "device offline" transport and a freshly started daemon ADB
-// with no transport at all ("device '<target>' not found") are repaired by the
-// same disconnect/connect sequence. Other adb failures keep their original
-// retry behaviour.
-var adbNoTransport = regexp.MustCompile(`(?i)\bdevice\s+.*\bnot found\b`)
+// A stale "device offline" transport and a freshly started daemon ADB with no
+// transport at all ("device '<target>' not found", or adb's plural
+// "no devices/emulators found") are repaired by the same disconnect/connect
+// sequence. Patterns are deliberately narrow: "device unauthorized: pin file
+// not found" is not a missing transport and must keep its original behaviour.
+var (
+	adbDeviceNotFound = regexp.MustCompile(`(?i)\bdevice\s+(?:'[^']*'|"[^"]*")?\s*not found\b`)
+	adbNoDevicesFound = regexp.MustCompile(`(?i)\bno devices?\s*/\s*emulators? found\b`)
+)
 
 func adbDeviceOffline(err error) bool {
 	if err == nil {
 		return false
 	}
 	text := strings.ToLower(adbDetail(err))
-	return strings.Contains(text, "device offline") || adbNoTransport.MatchString(text)
+	return strings.Contains(text, "device offline") ||
+		adbDeviceNotFound.MatchString(text) ||
+		adbNoDevicesFound.MatchString(text)
 }
 
 // adbReconnect performs the manual recovery sequence that worked on the

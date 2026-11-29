@@ -548,10 +548,22 @@ func ensurePasskeyFIFO(method, fifo string) (string, error) {
 	return fifo, nil
 }
 
-// startCommission registers the selected agent and makes the adapter pairable
-// for the window. Passkey Entry creates a FIFO only in manual mode; finishCommission
-// or abortCommission reverses these steps.
+// startCommission is the startup-path entry point. It acquires the very same
+// reservation as the hot API and never adopts one held by another caller.
 func (d *daemon) startCommission(until time.Time, fifo, method string) error {
+	if err := d.reserveCommissionStart(time.Now()); err != nil {
+		return fmt.Errorf("reservar comision: %s", err.Reason)
+	}
+	defer d.releaseCommissionStart()
+	return d.startCommissionReserved(until, fifo, method)
+}
+
+// startCommissionReserved registers the selected agent and makes the adapter
+// pairable for the window. The caller MUST hold the reservation for the whole
+// call: the 1 s supervisor must not close a window whose D-Bus registration is
+// still in progress. Passkey Entry creates a FIFO only in manual mode;
+// finishCommission or abortCommission reverses these steps.
+func (d *daemon) startCommissionReserved(until time.Time, fifo, method string) error {
 	if err := validatePairingSettings(method, d.adbTarget); err != nil {
 		return err
 	}
@@ -565,14 +577,6 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	}
 	atStart := d.currentBonded()
 	d.mu.Lock()
-	// The startup path does not go through reserveCommissionStart, so hold the
-	// same guard here. The 1 s supervisor must not close a window whose D-Bus
-	// registration is still in progress. The hot API already holds the guard;
-	// in that case only its caller releases it.
-	ownsReservation := !d.commissionStarting
-	if ownsReservation {
-		d.commissionStarting = true
-	}
 	d.commissioning = true
 	d.commissionUntil = until
 	d.passkeyFIFO = fifo
@@ -580,11 +584,6 @@ func (d *daemon) startCommission(until time.Time, fifo, method string) error {
 	d.bondedAtStart = atStart
 	d.passkeyPending = nil
 	d.mu.Unlock()
-	defer func() {
-		if ownsReservation {
-			d.releaseCommissionStart()
-		}
-	}()
 
 	agent := &commissionAgent{d: d, peer: d.peer, justWorks: method == pairingJustWorks, adbPasskey: method == pairingADB}
 	if err := d.c.Export(agent, commissionAgentPath, "org.bluez.Agent1"); err != nil {
@@ -634,10 +633,11 @@ func (d *daemon) releaseCommissionStart() {
 	d.mu.Unlock()
 }
 
-// StartCommission implements the hot API route using the same window machinery
-// as the startup flags: one agent, one bounded Pairable window, no bond writes.
-// The reservation is released on both success and failure; a failed start has
-// already been rolled back by abortCommission.
+// StartCommission implements the hot API route. Like the startup path it
+// acquires its own reservation and calls the helper that assumes it; it never
+// adopts a reservation held by the other route. One agent, one bounded Pairable
+// window, no bond writes. The reservation is released on both success and
+// failure; a failed start has already been rolled back by abortCommission.
 func (d *daemon) StartCommission(method string, window time.Duration) *apiError {
 	if err := validatePairingSettings(method, d.adbTarget); err != nil {
 		return &apiError{Status: 400, Code: "invalid_pairing_method", Reason: adbSanitize(err.Error())}
@@ -649,7 +649,7 @@ func (d *daemon) StartCommission(method string, window time.Duration) *apiError 
 	d.mu.Lock()
 	fifo := d.passkeyFIFOPath
 	d.mu.Unlock()
-	if err := d.startCommission(time.Now().Add(window), fifo, method); err != nil {
+	if err := d.startCommissionReserved(time.Now().Add(window), fifo, method); err != nil {
 		return &apiError{Status: 500, Code: "commission_start_failed", Reason: adbSanitize(err.Error())}
 	}
 	return nil
