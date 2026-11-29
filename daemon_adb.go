@@ -15,7 +15,14 @@ import (
 )
 
 const (
-	adbCommandLimit = 5 * time.Second
+	// adbCommandLimit bounds one adb invocation (connect/disconnect no-ops
+	// return instantly regardless; this matters for the native shell
+	// handshake). Verified in production 2026-11-29: the native CNXN/AUTH
+	// handshake against the real projector over Wi-Fi did not complete
+	// within 5s and timed out on the read, even though the old CLI-based
+	// `adb connect` succeeded in ~4s against the same device — the native
+	// path's extra RSA-sign round trip needs more headroom.
+	adbCommandLimit = 10 * time.Second
 	adbPollInterval = 700 * time.Millisecond
 	// addRemoteSequenceLimit is the total budget for one maybeStartAddRemote
 	// call: up to 4 adb invocations (am start, disconnect, connect, retried am
