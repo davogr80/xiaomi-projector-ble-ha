@@ -116,6 +116,7 @@ func (d *daemon) monitor() {
 		d.refresh()
 		d.commissionCheck()
 		d.maybeStartAddRemote(time.Now())
+		d.maybeAutoRecoverStaleBond(time.Now())
 
 		snap := d.obs.snapshot()
 		d.mu.Lock()

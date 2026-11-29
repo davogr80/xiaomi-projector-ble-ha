@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.3.2"
+const daemonVersion = "0.4.0"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
@@ -21,6 +21,14 @@ type daemonOptions struct {
 	PairingMethod string
 	PasskeyFIFO   string
 	ADBTarget     string
+	// AutoRebond is the one deliberate exception to "it never removes
+	// bonds": when the existing bond's reconnection enters a storm (several
+	// short-lived links in a row — the observed symptom of Android
+	// re-pairing unstably over "Add Remote"), the daemon removes the stale
+	// bond itself and opens a fresh ADB commission window, with no human
+	// in the loop. Off by default; requires ADBTarget (it needs to read the
+	// new PIN automatically).
+	AutoRebond bool
 }
 
 type daemon struct {
@@ -73,6 +81,12 @@ type daemon struct {
 	// Xiaomi's "Add remote" screen again. It is set when advertising starts
 	// and pushed back by a backoff after each launch, never by a new window.
 	addRemoteNextAt time.Time
+	// autoRebond and lastAutoRecoveryAt gate the automatic stale-bond
+	// recovery (see daemon_autorebond.go): a deliberate, opt-in exception to
+	// "never remove bonds", backed off so a projector that is simply off or
+	// unreachable cannot drive a tight remove/re-pair loop.
+	autoRebond         bool
+	lastAutoRecoveryAt time.Time
 	// stdinLines carries whole lines read from os.Stdin by the single
 	// background reader goroutine started by ensureStdinReader. Buffered to
 	// one: RequestPasskey only ever cares about the latest line delivered

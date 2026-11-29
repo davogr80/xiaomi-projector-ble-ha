@@ -13,10 +13,14 @@ import (
 )
 
 // Commissioning is an explicit, time-bounded exception to the daemon's
-// "bond required" rule. It never removes bonds. Passkey Entry is the default.
-// Opt-in JustWorks allows an unauthenticated bond, limited by the configured
-// peer MAC and the duration of the window. The GATT application registered by
-// runDaemon stays alive across the window and after the bond is confirmed.
+// "bond required" rule. It never removes bonds on its own. Passkey Entry is
+// the default. Opt-in JustWorks allows an unauthenticated bond, limited by
+// the configured peer MAC and the duration of the window. The GATT
+// application registered by runDaemon stays alive across the window and
+// after the bond is confirmed. The ONE exception to "never removes bonds" in
+// this whole codebase is maybeAutoRecoverStaleBond (daemon_autorebond.go),
+// opt-in via --auto-rebond, which calls StartCommission AFTER removing a
+// bond it has independent storm evidence against.
 const commissionAgentPath = dbus.ObjectPath("/hogpd/agent")
 
 type commissionAgent struct {

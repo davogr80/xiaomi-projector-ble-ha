@@ -1,5 +1,5 @@
 name: "Mando Bluetooth Xiaomi (HOGP)"
-version: "0.3.2"
+version: "0.4.0"
 slug: "hogpd"
 description: "Mando BLE HID para Xiaomi MiProjLAS2: flechas, volumen y menú; alta Passkey, ADB o Just Works. Experimental, sin validar en campo: reconexión ADB y Just Works."
 url: "https://github.com/davogr80/xiaomi-projector-ble-ha"
@@ -26,6 +26,12 @@ privileged:
 #   adb necesita adb_target configurado aquí al arrancar: el endpoint no cambia
 #   el destino ADB del proceso.
 # - token protege también /commission/start, igual que /key y /commission/pin.
+# - auto_rebond requiere adb_target. Si la reconexión al vínculo existente
+#   entra en un ciclo de varios enlaces cortos seguidos (el daemon ya lo
+#   detecta para pausar el anuncio), el daemon borra ese vínculo por sí mismo
+#   y vuelve a emparejar con una ventana ADB nueva, leyendo el PIN solo. Sin
+#   intervención humana. Si no quieres que el daemon borre vínculos nunca,
+#   déjalo en false.
 options:
   peer: ""
   api: "127.0.0.1:8765"
@@ -34,6 +40,7 @@ options:
   commission_window: 5
   pairing_method: passkey
   adb_target: ""
+  auto_rebond: true
 schema:
   peer: str
   api: str
@@ -42,3 +49,4 @@ schema:
   commission_window: int(1,60)
   pairing_method: list(passkey|justworks|adb)
   adb_target: str
+  auto_rebond: bool

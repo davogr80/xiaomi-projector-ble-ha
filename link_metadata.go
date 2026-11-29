@@ -157,6 +157,17 @@ func (d *linkObserver) noteSubscribed() {
 	d.smpEvents = nil
 }
 
+// clearStorm discards the recent short-link history. Call this right after a
+// deliberate action that invalidates it as evidence against what comes next
+// (automatic bond removal + a fresh commission window): the short-lived
+// links that triggered the storm were about the OLD bond, and must not also
+// veto advertising for the NEW identity being established.
+func (d *linkObserver) clearStorm() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.durations = nil
+}
+
 // observability prunes the SMP window and evaluates the storm condition.
 // It never changes connection state.
 func (d *linkObserver) observability(now time.Time) obsReport {

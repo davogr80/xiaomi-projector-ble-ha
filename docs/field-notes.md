@@ -630,6 +630,39 @@ aparezca en pantalla (vía `POST /commission/pin` si el ADB nativo no lo
 captura solo). El bond fresco demostró funcionar de extremo a extremo
 sin intervención manual, como se vio al principio de esta sesión.
 
+## §9.3 — Recuperación automática del vínculo (v0.4.0), 29/11/2026
+
+A petición explícita: la recomendación manual de §9.2 ("borra el vínculo y
+reempareja de cero") se automatizó por completo. `daemon_autorebond.go`
+añade `maybeAutoRecoverStaleBond`, que corre en el supervisor de 1s junto a
+`maybeStartAddRemote` y reutiliza el detector de *reconnect-storm* que ya
+existía (`observability().storm`, antes solo pausaba el anuncio). Cuando
+dispara con un bond existente, `adb_target` configurado, sin ventana de alta
+abierta y respetando un cooldown de 5 minutos: borra el vínculo
+(`org.bluez.Adapter1.RemoveDevice`, equivalente a `bluetoothctl remove`,
+único lugar del código que lo hace) y abre una ventana ADB nueva —
+`startCommission`/`StartCommission` ya leen el PIN solos vía el cliente ADB
+nativo, cerrando el ciclo sin ningún humano de por medio.
+
+Es la **única excepción deliberada** a la regla "nunca se borran vínculos
+desde Go" que gobierna el resto del código; está detrás de un flag opt-in
+(`--auto-rebond`, expuesto como `auto_rebond: true` por defecto en
+`config.yaml`, solo activo si `adb_target` está configurado) para que quien
+no lo quiera pueda desactivarlo con una opción, no editando código.
+
+**Probado:** la lógica de activación (9 tests en
+`daemon_autorebond_test.go`: opt-out, sin `adb_target`, sin storm, sin bond,
+ventana ya abierta, cooldown respetado/expirado, fallo de borrado no abre
+ventana, éxito limpia el historial de storm antes de comisionar). **Sin
+probar aún:** el ciclo completo contra el proyector real (requiere que la
+suscripción vuelva a oscilar de forma natural, o forzarlo con
+`bluetoothctl disconnect` + «Añadir mando» repetido, que es precisamente lo
+que se evitó hacer al cierre de la sesión anterior por falta de confirmación
+del usuario). Próxima sesión: desplegar v0.4.0 y, la próxima vez que el
+mando se quede en `subscribed: false` sostenido, confirmar en los logs que
+`HOGPD_AUTO_RECOVERY_START` → `HOGPD_BOND_REMOVED` →
+`HOGPD_AUTO_RECOVERY_COMMISSION_STARTED` aparecen solos, sin intervención.
+
 **Vía de emergencia que sigue disponible si el cliente nativo también
 fallara:** usar la integración `androidtv` ya existente para (a) disparar
 `am start -a com.xiaomi.mitv.settings.ADD_REMOTE` vía
