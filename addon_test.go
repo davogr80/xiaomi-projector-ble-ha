@@ -105,7 +105,8 @@ func TestAddonDockerfileAndRunScript(t *testing.T) {
 	requireMatch(t, run, `bashio::config 'adb_target'`, "destino ADB desde options")
 	requireMatch(t, run, `export HOME=/data`, "clave ADB persistente bajo HOME del add-on")
 	requireMatch(t, run, `--adb-target="\$\{ADB_TARGET\}"`, "destino ADB enviado al daemon")
-	requireMatch(t, run, `(?m)^if bashio::config\.has_value 'adb_target'; then\n(?: {4}[^\n]*\n)* {4}set -- "\$@" --adb-target="\$\{ADB_TARGET\}"\nfi\nif bashio::config\.true 'commission'; then`, "adb_target disponible aunque commission:false para POST /commission/start")
+	requireMatch(t, run, `(?m)^if bashio::config\.has_value 'adb_target'; then\n(?: {4}[^\n]*\n)* {4}set -- "\$@" --adb-target="\$\{ADB_TARGET\}"\n(?: {4}[^\n]*\n)*fi\nif bashio::config\.true 'commission'; then`, "adb_target disponible aunque commission:false para POST /commission/start")
+	requireMatch(t, run, `adb start-server`, "servidor adb arrancado una sola vez, desacoplado del timeout del daemon")
 	requireMatch(t, run, `if bashio::config\.has_value 'token'; then`, "token opcional")
 	// s6 da /dev/null al servicio. Reabrir /proc/1/fd/0 para recuperar el
 	// stdin del contenedor no está probado dentro de HAOS y añade una vía de

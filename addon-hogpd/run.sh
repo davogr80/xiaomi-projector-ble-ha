@@ -23,6 +23,14 @@ if bashio::config.has_value 'adb_target'; then
     chmod 0700 /data/.android
     export HOME=/data
     set -- "$@" --adb-target="${ADB_TARGET}"
+    # Arranca el servidor adb local (127.0.0.1:5037) una sola vez, desacoplado
+    # de cualquier timeout del daemon. Sin esto, cada invocación de `adb`
+    # intenta levantar el servidor de cero ("daemon not running; starting
+    # now"), y el deadline con el que el daemon mata al cliente adb mataba
+    # también al servidor recién arrancado antes de que terminara de
+    # independizarse (verificado en campo 2026-11-29: casi todas las
+    # llamadas con el servidor ya corriendo fallaban igual por este motivo).
+    adb start-server || bashio::log.warning "adb start-server falló; las reconexiones ADB pueden seguir pagando el coste de arranque del servidor"
 fi
 if bashio::config.true 'commission'; then
     WINDOW="$(bashio::config 'commission_window')"

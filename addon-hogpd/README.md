@@ -2,7 +2,7 @@
 
 Add-on experimental para **Home Assistant OS de 64 bits (aarch64)**. Se presenta como un mando BLE HID para el Xiaomi MiProjLAS2 y mantiene el servicio activo en segundo plano. Permite enviar teclas verificadas y abrir una ventana de emparejamiento sin reiniciar Home Assistant.
 
-> **Estado actual:** el add-on se construye y arranca en HAOS. La conexión ADB automática y el modo `justworks` aún necesitan pruebas de campo. En el último arranque, el intento de abrir «Añadir mando» no encontró el dispositivo ADB; no se debe asumir que la reconexión automática ya funciona.
+> **Estado actual:** el add-on se construye, arranca y **se ha validado en campo (29-11)**: vínculo, suscripción HID y envío de teclas confirmados reales contra el Xiaomi MiProjLAS2 desde Lovelace de HA. El modo `justworks` sigue sin validar.
 
 ## Qué ofrece
 
@@ -42,7 +42,7 @@ El add-on requiere acceso al bus Bluetooth y permisos elevados en el host. Es so
 ### Métodos de emparejamiento
 
 - **Passkey:** el proyector muestra un código que una persona debe entregar al daemon cuando se solicite. Es autenticado, pero requiere intervención humana en cada solicitud.
-- **ADB:** intenta abrir «Añadir mando» (solo mientras una ventana de alta esté activa) y leer el código de la pantalla automáticamente. Requiere que Android confíe en la clave ADB del add-on. **La reconexión automática ADB aún necesita validación en campo tras la corrección del transporte inicial.**
+- **ADB:** abre «Añadir mando» (solo mientras una ventana de alta esté activa) y lee el código de la pantalla automáticamente. Requiere que Android confíe en la clave ADB del add-on. **Validado en campo el 29-11-2026** tras el fix de `adb start-server` (v0.3.0): el bond, la suscripción y el envío de teclas funcionaron de extremo a extremo.
 - **Just Works:** no usa código y crea un vínculo sin autenticación. Su funcionamiento depende de la negociación Bluetooth del proyector; no se ha probado en el hardware real. No usar como método habitual.
 
 ## API local

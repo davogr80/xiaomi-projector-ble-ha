@@ -504,3 +504,50 @@ completo simulado en `test_xiaomi_pair_commission.py`: anuncio → asistente →
 físico; no se ha demostrado que este firmware elija Passkey Entry con
 `KeyboardOnly` en esta ventana concreta ni que el PIN aparezca siempre dentro
 de los 45 s.
+
+## §8 — Primer emparejamiento real confirmado en campo, 29/11/2026
+
+**Resultado final: `bonded=true connected=true subscribed=true`, tecla `up`
+enviada y aceptada (`press_accepted=true release_accepted=true`) desde el
+mando Lovelace de HA.** Documentado aquí por si el ciclo ADB vuelve a fallar.
+
+**Causa raíz del fallo de ADB automático del add-on, encontrada en campo:**
+el cliente `adb` del contenedor no tenía un servidor local (`127.0.0.1:5037`)
+persistente. Cada invocación de `adb` imprimía `daemon not running; starting
+now` y pagaba el coste completo de arrancar el servidor desde cero. Como el
+daemon mata el proceso `adb` con el deadline de `adbCommandLimit`/
+`addRemoteSequenceLimit` (`context.WithTimeout` → SIGKILL), ese kill también
+se llevaba por delante al servidor recién lanzado antes de que terminara de
+independizarse del proceso padre — así que nunca sobrevivía a la siguiente
+llamada. Resultado observado: `adb connect` se colgaba los 5 s completos y
+expiraba con `context deadline exceeded`, indefinidamente, aunque el puerto
+TCP 5555 del proyector estuviera abierto y alcanzable (confirmado con `nc`).
+
+**Fix (v0.3.0):** `run.sh` ejecuta `adb start-server` una sola vez al
+arrancar el add-on, fuera de cualquier invocación con deadline, para que el
+servidor quede corriendo de forma estable antes de que el daemon haga su
+primera llamada.
+
+**Cómo se diagnosticó sin acceso a shell dentro del contenedor:** la
+integración `androidtv` nativa de HA (`media_player.android_tv_192_168_1_199`)
+mantiene su propia conexión ADB persistente y funcional al mismo proyector —
+se usó para (a) descartar que el problema fuera del lado Android/proyector
+(el ADB de HA sí completaba el handshake), y (b) como vía de emergencia para
+leer el PIN en pantalla (`androidtv.adb_command` con el mismo
+`adbDumpCommand` de uiautomator que usa el daemon) y entregarlo manualmente
+vía `POST /commission/pin` mientras el fix de `adb start-server` no estaba
+desplegado aún. Se descartó la hipótesis inicial de "conflicto de sesión ADB
+entre `androidtv` y hogpd" (desactivar `androidtv` no cambió el síntoma).
+
+**Hallazgo colateral:** `hassio.addon_stdin` **no llega** al daemon en este
+add-on (s6 no hereda el stdin del contenedor al servicio `legacy-services`),
+confirmando lo que ya advertía este documento como "no verificado dentro de
+HAOS". `POST /commission/pin` (vía `rest_command` nuevo
+`hogpd_commission_pin`) es la vía fiable para entregar el PIN desde HA Core.
+
+**Vínculo asimétrico observado una vez:** tras un primer intento de PIN que
+pudo llegar tarde a una ventana ya cerrada, nuevas conexiones se cortaban
+inmediatamente (`LINK DISCONNECTED reason=0x13`) sin siquiera pedir PIN. Se
+resolvió con `bluetoothctl remove <peer>` en la Pi (sin tocar nada en el
+proyector) y reemparejando de cero. No confirmado si esto era necesario o
+coincidencia con el reinicio del add-on que siguió.
