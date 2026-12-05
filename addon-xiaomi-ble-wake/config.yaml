@@ -1,0 +1,20 @@
+name: Xiaomi BLE Wake (producción)
+version: "1.0.4"
+slug: xiaomi_ble_wake
+description: Despierta el proyector Xiaomi MiProjLAS2 por BLE suplantando temporalmente la dirección del mando original.
+arch: [aarch64]
+startup: application
+boot: manual
+init: false
+host_network: true
+host_dbus: true
+privileged: [NET_ADMIN, NET_RAW]
+apparmor: true
+hassio_api: true
+hassio_role: manager
+options:
+  original_mac: ""
+  remote_mac: ""
+schema:
+  original_mac: str
+  remote_mac: str

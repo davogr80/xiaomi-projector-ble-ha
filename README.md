@@ -83,7 +83,7 @@ Para verificar el ciclo, observa `KEY_POWER` en Android sin inyectarlo, confirma
 
 Para ejecutar las pruebas puras en macOS: `go test -v arrow_gate.go arrow_gate_test.go link_metadata.go link_metadata_test.go`. En Linux, `go test -v ./...` incluye asimismo las de validación de configuración y emparejamiento. Las pruebas unitarias no cambian Bluetooth. Para separar explícitamente la verificación offline de cualquier pairing físico y sus prerrequisitos/limitaciones, consulta [docs/pairing-recovery.md](docs/pairing-recovery.md).
 
-No se publican valores de autenticación, claves, vínculos, configuraciones reales, APK, trazas brutas ni lógica de wake. Los modos del repositorio son experimentales; no hay servicio HA de control ni apagado BLE desplegado. Mantén el encendido BLE existente y el apagado ADB como rutas separadas.
+Los modos de pairing y control del repositorio siguen siendo experimentales; el apagado HOGP no se considera resuelto para uso diario. El encendido BLE desde HA sí quedó probado en un add-on independiente: [addon-xiaomi-ble-wake](addon-xiaomi-ble-wake/). Mantén el encendido BLE y el apagado por ADB como rutas separadas.
 
 ## Ciclo completo verificado: alta, suscripción, apagado real y persistencia
 
@@ -111,3 +111,9 @@ Repitiendo el mismo patrón de alta (`xiaomi_pair_keys.py`, modo `pair-keys`) y 
 **Reconexión sin PIN:** cerrada sin éxito tras extender la espera a 160 s; el resultado fue peor que antes (Android ni completa el descubrimiento de servicios). Recomendación: repetir el ciclo completo de alta cada vez (automático, ~15-25 s, sin intervención humana) para una futura acción de HA. Detalle en [docs/field-notes.md](docs/field-notes.md).
 
 **Hipótesis de la caché descartada:** repitiendo la prueba con un vínculo recién creado en ambos lados (sin residuo posible de los experimentos de Home), el resultado fue idéntico. El problema es estructural, no un residuo: Android solo acepta la conexión HID de este periférico cuando «Añadir mando» está abierto dirigiendo el proceso. Detalle en [docs/field-notes.md](docs/field-notes.md).
+
+## Encendido BLE desde HA — integración persistente y prueba de campo (2026-12-05)
+
+El encendido confirmado no usa el enlace HOGP. `script.proyector_encender_ble` inicia el add-on one-shot `local_xiaomi_ble_wake` v1.0.4; este anuncia por BLE desde el host HAOS, con la identidad/ad payload temporal del mando original. El procedimiento detiene HOGPD y Bluetooth, recupera el canal HCI USER, emite durante 12 s y restaura la MAC original, Bluetooth y HOGPD. Evidencia: `WAKE_EXIT=0`, `HCI_ADDRESS_RESTORED`, `HOGPD_RESTART_HTTP=200`; ADB confirmó `sys.boot_completed=1`, `mWakefulness=Awake` y pantalla `ON` tras ~60 s. La documentación y fuente reproducible están en [`addon-xiaomi-ble-wake/`](addon-xiaomi-ble-wake/); el Dockerfile compila el ejecutable Linux/aarch64 desde `wake.go` y las direcciones específicas no se guardan en Git. La reconstrucción cruzada Linux/aarch64 desde `wake.go` también se verificó con Go 1.26.4.
+
+La clave SSH temporal se retiró, pero el listener `dropbear` en 22222 seguía abierto en la última comprobación: queda como pendiente operativo, no se afirma que el puerto esté cerrado.

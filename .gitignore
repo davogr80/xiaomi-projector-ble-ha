@@ -12,3 +12,4 @@ __pycache__/
 .DS_Store
 /addon-hogpd/hogpd-local-pair
 /xiaomi-projector-ble-ha
+/addon-xiaomi-ble-wake/wake
