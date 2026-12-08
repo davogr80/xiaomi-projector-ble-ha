@@ -97,12 +97,9 @@ func TestAdvanceCaptureAcceptsGenerationZero(t *testing.T) {
 	}
 }
 
-func TestPowerIsNotAnAPIAcceptableKey(t *testing.T) {
-	if _, ok := lookupKey("power"); ok {
-		t.Fatal("power no debe estar en la lista de teclas")
-	}
-	if !powerRequested("power") {
-		t.Fatal("powerRequested no reconoce power")
+func TestVerifiedKeys(t *testing.T) {
+	if key, ok := lookupKey("power"); !ok || key.Usage != 0x66 {
+		t.Fatal("power debe usar HID 0x66")
 	}
 	for _, name := range []string{"right", "left", "down", "up", "select", "volume_up", "volume_down", "menu"} {
 		if _, ok := lookupKey(name); !ok {

@@ -122,7 +122,7 @@ func TestKeyRejections(t *testing.T) {
 	}{
 		{"sin content-type", "", `{"name":"right"}`, 415, "unsupported_media_type", 0},
 		{"tipo equivocado pero admitido", "text/plain", `{"name":"right"}`, 415, "unsupported_media_type", 0},
-		{"power", "application/json", `{"name":"power"}`, 403, "power_disabled", 0},
+		{"power", "application/json", `{"name":"power"}`, 200, "", 1},
 		{"clave desconocida", "application/json", `{"name":"back"}`, 400, "unknown_key", 0},
 		{"campo extra", "application/json", `{"name":"right","hold_ms":9000}`, 400, "bad_json", 0},
 		{"json roto", "application/json", `{"name":`, 400, "bad_json", 0},
@@ -139,7 +139,7 @@ func TestKeyRejections(t *testing.T) {
 			if resp.StatusCode != tc.status {
 				t.Fatalf("status=%d, quiero %d (body=%v)", resp.StatusCode, tc.status, body)
 			}
-			if body["error"] != tc.errCode {
+			if (tc.errCode == "" && body["error"] != nil) || (tc.errCode != "" && body["error"] != tc.errCode) {
 				t.Fatalf("error=%v, quiero %s", body["error"], tc.errCode)
 			}
 			if c.calls != tc.calls {
