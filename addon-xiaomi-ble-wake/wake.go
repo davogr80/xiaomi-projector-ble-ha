@@ -40,14 +40,22 @@ func bindUserChannel(devID int) (int, error) {
 	return fd, nil
 }
 
+// sendCmd writes one command packet to the raw HCI socket. Writes interrupted by a signal are
+// retried until the write lands or genuinely fails; without this loop a SIGCHLD/SIGALRM landing
+// mid-write would report EINTR and lose a parameter/data/enable command silently.
 func sendCmd(fd int, opcode uint16, params []byte) error {
 	pkt := make([]byte, 0, 4+len(params))
 	pkt = append(pkt, 0x01) // HCI command packet type
 	pkt = append(pkt, byte(opcode&0xff), byte(opcode>>8))
 	pkt = append(pkt, byte(len(params)))
 	pkt = append(pkt, params...)
-	_, err := syscall.Write(fd, pkt)
-	return err
+	for {
+		_, err := syscall.Write(fd, pkt)
+		if err == syscall.EINTR {
+			continue
+		}
+		return err
+	}
 }
 
 func readEvent(fd int, timeout time.Duration) ([]byte, error) {
@@ -58,34 +66,27 @@ func readEvent(fd int, timeout time.Duration) ([]byte, error) {
 		fdset.Bits[fd/64] |= 1 << (uint(fd) % 64)
 		tv := syscall.NsecToTimeval(int64(50 * time.Millisecond))
 		n, err := syscall.Select(fd+1, fdset, nil, nil, &tv)
+		if err == syscall.EINTR {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		if n > 0 {
 			nr, err := syscall.Read(fd, buf)
+			if err == syscall.EINTR {
+				continue
+			}
 			if err != nil {
 				return nil, err
+			}
+			if nr == 0 {
+				continue // spurious readiness; keep waiting for a real event until the deadline
 			}
 			return buf[:nr], nil
 		}
 	}
 	return nil, fmt.Errorf("timeout")
-}
-
-func reverseMAC(mac string) ([]byte, error) {
-	parts := strings.Split(mac, ":")
-	if len(parts) != 6 {
-		return nil, fmt.Errorf("invalid bluetooth address")
-	}
-	b := make([]byte, 6)
-	for i := 0; i < 6; i++ {
-		v, err := hex.DecodeString(parts[i])
-		if err != nil || len(v) != 1 {
-			return nil, fmt.Errorf("invalid bluetooth address")
-		}
-		b[5-i] = v[0] // reverse: parts[0] is MSB -> goes last
-	}
-	return b, nil
 }
 
 func writeBDAddr(fd int, macLE []byte) error {
@@ -97,11 +98,28 @@ func writeBDAddr(fd int, macLE []byte) error {
 		return err
 	}
 	fmt.Printf("WRITE_BDADDR_EVENT % x\n", ev)
+	rc, identified := hciEventStatus(ev)
+	if !identified || rc != 0 {
+		// Unknown frame layout or an explicit nonzero status: surface what was seen so the log keeps
+		// both the parsed code and the raw bytes when a controller answers with an exotic encoding.
+		fmt.Printf("WRITE_BDADDR_STATUS identified=%v rc=0x%02X\n", identified, rc)
+	}
+	if rc != 0 {
+		return fmt.Errorf("controller rejected address (status=0x%02X)", rc)
+	}
 	return nil
 }
 
 func main() {
 	devIdx := 0
+	if raw := strings.TrimSpace(os.Getenv("XIAOMI_WAKE_DEV_IDX")); raw != "" {
+		n, err := devIndexFromEnv(raw)
+		if err != nil {
+			fmt.Println("ERROR invalid XIAOMI_WAKE_DEV_IDX", err)
+			os.Exit(1)
+		}
+		devIdx = n
+	}
 	originalMAC := strings.TrimSpace(os.Getenv("XIAOMI_WAKE_ORIGINAL_MAC"))
 	if originalMAC == "" {
 		fmt.Println("ERROR missing XIAOMI_WAKE_ORIGINAL_MAC")
