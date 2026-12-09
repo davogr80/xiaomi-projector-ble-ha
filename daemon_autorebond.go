@@ -16,6 +16,7 @@ package main
 // client (daemon_adb.go), with no human needed at any step.
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -62,6 +63,16 @@ func (d *daemon) removeBond() error {
 // stub this indirection instead of the real method.
 var startFreshADBCommission = func(d *daemon) *apiError {
 	return d.StartCommission(pairingADB, autoRecoveryWindow)
+}
+
+// adbAliveProbe reports whether the projector answers a trivial ADB command.
+// The silent-loss watchdog must not re-pair a projector that is simply off:
+// a stale bond plus an offline ADB is an off projector, not a lost BLE link.
+var adbAliveProbe = func(ctx context.Context, target string, deadline time.Time) bool {
+	out, err := adbRun(ctx, min(adbCommandLimit, time.Until(deadline)), "-s", target, "shell", "true")
+	refusal := adbConnectRefusal(out)
+	clear(out)
+	return err == nil && refusal == ""
 }
 
 // maybeAutoRecoverStaleBond runs from the 1 s supervisor, right alongside
@@ -141,6 +152,13 @@ func (d *daemon) maybeAutoRecoverSilent(now time.Time) {
 	d.mu.Unlock()
 
 	fmt.Println("HOGPD_AUTO_RECOVERY_START reason=silent_loss")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	alive := adbAliveProbe(ctx, d.adbTarget, time.Now().Add(5*time.Second))
+	cancel()
+	if !alive {
+		fmt.Println("HOGPD_AUTO_RECOVERY_SKIP reason=adb_offline")
+		return
+	}
 	if d.bonded {
 		if err := d.removeBond(); err != nil {
 			fmt.Printf("HOGPD_AUTO_RECOVERY_REMOVE_FAILED detail=%q\n", adbSanitize(err.Error()))

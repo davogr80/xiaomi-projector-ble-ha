@@ -6,6 +6,7 @@ package main
 // real D-Bus connection.
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -164,6 +165,13 @@ func TestMaybeAutoRecoverStaleBondDoesNotRepairWhenRemoveFails(t *testing.T) {
 	}
 }
 
+func stubADBAlive(t *testing.T, alive bool) {
+	t.Helper()
+	prev := adbAliveProbe
+	adbAliveProbe = func(_ context.Context, _ string, _ time.Time) bool { return alive }
+	t.Cleanup(func() { adbAliveProbe = prev })
+}
+
 func stubFreshCommission(t *testing.T) *int {
 	t.Helper()
 	calls := new(int)
@@ -179,6 +187,7 @@ func stubFreshCommission(t *testing.T) *int {
 func TestMaybeAutoRecoverSilentLossStartsCommission(t *testing.T) {
 	removeCalls := stubRemoveDevice(t, nil)
 	commissionCalls := stubFreshCommission(t)
+	stubADBAlive(t, true)
 	now := time.Now()
 	d := &daemon{
 		obs:                     &linkObserver{},
@@ -206,6 +215,7 @@ func TestMaybeAutoRecoverSilentLossStartsCommission(t *testing.T) {
 func TestMaybeAutoRecoverSilentLossIgnoresOldSubscription(t *testing.T) {
 	removeCalls := stubRemoveDevice(t, nil)
 	commissionCalls := stubFreshCommission(t)
+	stubADBAlive(t, true)
 	now := time.Now()
 	d := &daemon{
 		obs:                     &linkObserver{},
@@ -225,6 +235,7 @@ func TestMaybeAutoRecoverSilentLossIgnoresOldSubscription(t *testing.T) {
 func TestMaybeAutoRecoverSilentLossSkipsWhenConnected(t *testing.T) {
 	removeCalls := stubRemoveDevice(t, nil)
 	commissionCalls := stubFreshCommission(t)
+	stubADBAlive(t, true)
 	now := time.Now()
 	d := &daemon{
 		obs:                     &linkObserver{},
@@ -245,6 +256,7 @@ func TestMaybeAutoRecoverSilentLossSkipsWhenConnected(t *testing.T) {
 func TestMaybeAutoRecoverSilentLossStartsCommissionWithoutBond(t *testing.T) {
 	removeCalls := stubRemoveDevice(t, nil)
 	commissionCalls := stubFreshCommission(t)
+	stubADBAlive(t, true)
 	now := time.Now()
 	d := &daemon{
 		obs:                     &linkObserver{},
@@ -261,5 +273,27 @@ func TestMaybeAutoRecoverSilentLossStartsCommissionWithoutBond(t *testing.T) {
 	}
 	if *commissionCalls != 1 {
 		t.Fatalf("commission calls = %d, want 1", *commissionCalls)
+	}
+}
+
+func TestMaybeAutoRecoverSilentSkipsWhenADBOffline(t *testing.T) {
+	removeCalls := stubRemoveDevice(t, nil)
+	commissionCalls := stubFreshCommission(t)
+	prevProbe := adbAliveProbe
+	adbAliveProbe = func(_ context.Context, _ string, _ time.Time) bool { return false }
+	t.Cleanup(func() { adbAliveProbe = prevProbe })
+	now := time.Now()
+	d := &daemon{
+		obs:                     &linkObserver{},
+		bonded:                  true,
+		adbTarget:               "10.23.4.5:5555",
+		autoRebond:              true,
+		lastSubscribedAt:        now.Add(-time.Minute),
+		silentRecoveryAttemptAt: now.Add(-2 * time.Minute),
+		report:                  &arrowReport{},
+	}
+	d.maybeAutoRecoverSilent(now)
+	if *removeCalls != 0 || *commissionCalls != 0 {
+		t.Fatalf("must not re-pair an offline projector: remove=%d commission=%d", *removeCalls, *commissionCalls)
 	}
 }
