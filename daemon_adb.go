@@ -204,34 +204,21 @@ func adbDeviceOffline(err error) bool {
 		adbNoDevicesFound.MatchString(text)
 }
 
-// adbReconnect performs the manual recovery sequence that worked on the
-// projector: disconnect and connect the configured target before the next dump.
-// It runs inside the existing passkey window and never logs the dump contents.
-func adbReconnect(ctx context.Context, target string, deadline time.Time) {
-	adbLogf("HOGPD_ADB_RECONNECT_START target=%s", target)
-	failed := false
-	for _, stage := range []string{"disconnect", "connect"} {
-		remaining := time.Until(deadline)
-		if ctx.Err() != nil || remaining <= 0 {
-			return
-		}
-		out, err := adbRun(ctx, min(adbCommandLimit, remaining), stage, target)
-		refusal := adbConnectRefusal(out)
-		clear(out)
-		if err != nil || refusal != "" {
-			detail := adbDetail(err)
-			if refusal != "" {
-				detail = refusal
-			}
-			if detail == "" {
-				detail = "no response"
-			}
-			adbLogf("HOGPD_ADB_RECONNECT_FAILED stage=%s target=%s detail=%q", stage, target, detail)
-			failed = true
-		}
+// adbSettle gives the native client a moment to observe a stale transport.
+// runADB has no persistent ADB server: every shell dials a fresh TCP
+// connection, so disconnect/connect are not a reset. The retry belongs at
+// the call site; this only separates the backoff from the attempt.
+func adbSettle(ctx context.Context, target string, deadline time.Time) {
+	adbLogf("HOGPD_ADB_SETTLE target=%s", target)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return
 	}
-	if !failed {
-		adbLogf("HOGPD_ADB_RECONNECT_OK target=%s", target)
+	timer := time.NewTimer(min(2*time.Second, remaining))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
 	}
 }
 
@@ -246,21 +233,21 @@ const (
 )
 
 // adbStartAddRemote launches the pairing screen through the already configured
-// ADB target. The device-offline recovery reuses the field-proven helper and
-// never changes the retry policy of the passkey reader.
+// ADB target. The native client dials a fresh connection per command, so a
+// stale transport is recovered by retrying the actual command with a short
+// backoff, not by a disconnect/connect pair that runADB treats as no-ops.
 func adbStartAddRemote(ctx context.Context, target string, deadline time.Time) error {
 	args := []string{"-s", target, "shell", "am", "start", "-W", "-a", addRemoteAction}
 	adbLogf("HOGPD_ADB_ADDREMOTE_START target=%s", target)
-	out, err := adbRun(ctx, min(adbCommandLimit, time.Until(deadline)), args...)
-	refusal := adbConnectRefusal(out)
-	clear(out)
-	if adbDeviceOffline(err) {
-		adbReconnect(ctx, target, deadline)
-		out, err = adbRun(ctx, min(adbCommandLimit, time.Until(deadline)), args...)
-		refusal = adbConnectRefusal(out)
+	var last error
+	for attempt := 1; attempt <= 3; attempt++ {
+		out, err := adbRun(ctx, min(adbCommandLimit, time.Until(deadline)), args...)
+		refusal := adbConnectRefusal(out)
 		clear(out)
-	}
-	if err != nil || refusal != "" {
+		if err == nil && refusal == "" {
+			adbLogf("HOGPD_ADB_ADDREMOTE_OK target=%s attempt=%d", target, attempt)
+			return nil
+		}
 		detail := adbDetail(err)
 		if refusal != "" {
 			detail = refusal
@@ -268,11 +255,18 @@ func adbStartAddRemote(ctx context.Context, target string, deadline time.Time) e
 		if detail == "" {
 			detail = "no response"
 		}
-		adbLogf("HOGPD_ADB_ADDREMOTE_FAILED target=%s detail=%q", target, detail)
-		return fmt.Errorf("am start: %s", detail)
+		last = fmt.Errorf("am start: %s", detail)
+		adbLogf("HOGPD_ADB_ADDREMOTE_ATTEMPT_FAILED n=%d target=%s detail=%q", attempt, target, detail)
+		if attempt == 3 {
+			break
+		}
+		if !adbDeviceOffline(err) && refusal == "" {
+			break
+		}
+		adbSettle(ctx, target, deadline)
 	}
-	adbLogf("HOGPD_ADB_ADDREMOTE_OK target=%s", target)
-	return nil
+	adbLogf("HOGPD_ADB_ADDREMOTE_FAILED target=%s detail=%q", target, adbDetail(last))
+	return last
 }
 
 // maybeStartAddRemote runs from the 1 s supervisor. It only acts while the
@@ -410,7 +404,7 @@ func readPasskeyADB(target string, timeout time.Duration, cancel <-chan struct{}
 			clear(output)
 			adbLogf("HOGPD_ADB_DUMP_FAILED n=%d detail=%q", attempt, adbDetail(readErr))
 			if adbDeviceOffline(readErr) {
-				adbReconnect(ctx, target, deadline)
+				adbSettle(ctx, target, deadline)
 			}
 		default:
 			clear(output)

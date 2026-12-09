@@ -10,6 +10,12 @@ if [ -r /data/options.json ]; then
   OPTIONS_REMOTE_MAC=$(jq -r '.remote_mac // empty' /data/options.json 2>/dev/null || true)
   OPTIONS_ORIGINAL_MAC=$(jq -r '.original_mac // empty' /data/options.json 2>/dev/null || true)
 fi
+OPTIONS_DEV_IDX=""
+if [ -r /data/options.json ]; then
+  OPTIONS_DEV_IDX=$(jq -r '.dev_idx // "" | tostring' /data/options.json 2>/dev/null || true)
+fi
+DEV_IDX="${XIAOMI_WAKE_DEV_IDX:-$OPTIONS_DEV_IDX}"
+export XIAOMI_WAKE_DEV_IDX="$DEV_IDX"
 ORIGINAL_MAC="${XIAOMI_WAKE_ORIGINAL_MAC:-$OPTIONS_ORIGINAL_MAC}"
 REMOTE_MAC="${XIAOMI_WAKE_REMOTE_MAC:-$OPTIONS_REMOTE_MAC}"
 if [ -z "$ORIGINAL_MAC" ] || [ -z "$REMOTE_MAC" ]; then

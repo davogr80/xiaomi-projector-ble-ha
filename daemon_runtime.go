@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.4.0"
+const daemonVersion = "0.4.2"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
@@ -101,6 +101,14 @@ type daemon struct {
 	lastKeyAt    time.Time
 	keysAccepted uint64
 	keysRejected uint64
+	// lastSubscribedAt is the last moment the HID subscription was observed.
+	// The silent-loss watchdog only re-pairs inside a short window after it,
+	// so a projector that has been off for hours is not re-commissioned.
+	lastSubscribedAt time.Time
+	subscribedSeen   bool
+	// silentRecoveryAttemptAt bounds the wait before a silent loss triggers
+	// one recovery attempt; it is reset when the subscription returns.
+	silentRecoveryAttemptAt time.Time
 
 	// quietUntil is the end of the /quiet window (advertising only). It is
 	// purely a timer: it never disconnects, unsubscribes or touches bonds.

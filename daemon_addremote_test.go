@@ -76,13 +76,12 @@ func TestMaybeStartAddRemoteRespectsLinkAndWindowState(t *testing.T) {
 	}
 }
 
-func TestMaybeStartAddRemoteReconnectsWhenADBIsOffline(t *testing.T) {
+func TestMaybeStartAddRemoteRetriesWhenADBIsOffline(t *testing.T) {
 	logs := captureADBLogs(t)
 	const target = "10.23.4.5:5555"
 	calls := stubADB(t,
 		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
-		adbReply{output: []byte("disconnected " + target + "\n")},
-		adbReply{output: []byte("connected to " + target + "\n")},
+		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
 		adbReply{output: []byte("Starting: Intent { act=com.xiaomi.mitv.settings.ADD_REMOTE }\n")},
 	)
 	d := &daemon{adbTarget: target, commissioning: true, advertising: true, addRemoteNextAt: time.Now().Add(-time.Second)}
@@ -90,8 +89,7 @@ func TestMaybeStartAddRemoteReconnectsWhenADBIsOffline(t *testing.T) {
 
 	want := []string{
 		"-s " + target + " shell am start -W -a com.xiaomi.mitv.settings.ADD_REMOTE",
-		"disconnect " + target,
-		"connect " + target,
+		"-s " + target + " shell am start -W -a com.xiaomi.mitv.settings.ADD_REMOTE",
 		"-s " + target + " shell am start -W -a com.xiaomi.mitv.settings.ADD_REMOTE",
 	}
 	if len(*calls) != len(want) {
@@ -103,10 +101,13 @@ func TestMaybeStartAddRemoteReconnectsWhenADBIsOffline(t *testing.T) {
 		}
 	}
 	text := logs.String()
-	for _, marker := range []string{"HOGPD_ADB_ADDREMOTE_START", "HOGPD_ADB_RECONNECT_OK", "HOGPD_ADB_ADDREMOTE_OK"} {
+	for _, marker := range []string{"HOGPD_ADB_ADDREMOTE_START", "HOGPD_ADB_SETTLE", "HOGPD_ADB_ADDREMOTE_OK"} {
 		if !strings.Contains(text, marker) {
 			t.Errorf("missing %q:\n%s", marker, text)
 		}
+	}
+	if strings.Contains(text, "HOGPD_ADB_RECONNECT_OK") {
+		t.Errorf("the no-op reconnect marker must not be used:\n%s", text)
 	}
 }
 

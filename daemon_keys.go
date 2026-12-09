@@ -15,11 +15,10 @@ type keySpec struct {
 const defaultKeyHold = 200 * time.Millisecond
 const menuKeyHold = 1500 * time.Millisecond
 
-// verifiedKeys lists only keys with physical evidence in the project log:
-// arrows, Enter, Volume +/-, Menu (HID 0x65 -> KEY_COMPOSE) and Power. Power is
-// deliberately absent from the API: switching a toggle blind is unsafe and
-// this deliverable must fail closed instead of pressing it.
+// verifiedKeys lists HID usages with physical evidence in the project log.
+// Power is a toggle: callers must confirm the projector is awake before use.
 var verifiedKeys = []keySpec{
+	{Name: "power", Usage: 0x66, Hold: defaultKeyHold},
 	{Name: "right", Usage: 0x4f, Hold: defaultKeyHold},
 	{Name: "left", Usage: 0x50, Hold: defaultKeyHold},
 	{Name: "down", Usage: 0x51, Hold: defaultKeyHold},

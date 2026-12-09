@@ -330,29 +330,25 @@ func TestReadPasskeyADBStopsOnCancel(t *testing.T) {
 	}
 }
 
-// Un ADB que queda en "device offline" no se recupera repitiendo el mismo
-// dump: el remedio probado en campo es disconnect+connect sobre el MISMO target
-// antes del siguiente reintento, sin ampliar la ventana.
-func TestReadPasskeyADBReconnectsOnDeviceOfflineBeforeRetry(t *testing.T) {
+// Un ADB que queda en "device offline" no se recupera con un par
+// disconnect/connect (el cliente nativo no tiene servidor persistente): se
+// reintenta el mismo dump tras un pequeño asentamiento, sin ampliar la ventana.
+func TestReadPasskeyADBRetriesOnDeviceOfflineBeforeRetry(t *testing.T) {
 	logs := captureADBLogs(t)
 	const target = "10.23.4.5:5555"
 	calls := stubADB(t,
 		adbReply{output: []byte("connected to " + target + "\n")},
 		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
-		adbReply{output: []byte("disconnected " + target + "\n")},
-		adbReply{output: []byte("connected to " + target + "\n")},
 		adbReply{output: []byte(`<?xml version="1.0"?><hierarchy><node text="482 019"/></hierarchy>`)},
 	)
 
 	got, err := readPasskeyADB(target, 3*time.Second, nil)
 	if err != nil || got != 482019 {
-		t.Fatalf("passkey=%d err=%v, want 482019 after reconnecting", got, err)
+		t.Fatalf("passkey=%d err=%v, want 482019 after retrying", got, err)
 	}
 	want := []string{
 		"connect " + target,
 		"-s " + target + " shell " + adbDumpCommand,
-		"disconnect " + target,
-		"connect " + target,
 		"-s " + target + " shell " + adbDumpCommand,
 	}
 	if len(*calls) != len(want) {
@@ -364,13 +360,16 @@ func TestReadPasskeyADBReconnectsOnDeviceOfflineBeforeRetry(t *testing.T) {
 		}
 	}
 	text := logs.String()
-	for _, marker := range []string{"HOGPD_ADB_DUMP_FAILED", "HOGPD_ADB_RECONNECT", "HOGPD_ADB_PASSKEY_FOUND"} {
+	for _, marker := range []string{"HOGPD_ADB_DUMP_FAILED", "HOGPD_ADB_SETTLE", "HOGPD_ADB_PASSKEY_FOUND"} {
 		if !strings.Contains(text, marker) {
 			t.Errorf("missing %q in logs:\n%s", marker, text)
 		}
 	}
+	if strings.Contains(text, "HOGPD_ADB_RECONNECT") {
+		t.Errorf("the no-op reconnect marker must not be used:\n%s", text)
+	}
 	if strings.Contains(text, "482019") || strings.Contains(text, "482 019") {
-		t.Fatalf("the passkey leaked into the reconnect logs:\n%s", text)
+		t.Fatalf("the passkey leaked into the logs:\n%s", text)
 	}
 }
 
@@ -435,56 +434,50 @@ func TestADBDeviceOfflineDetectionIsSpecific(t *testing.T) {
 // Un daemon ADB recien arrancado no tiene transporte: el primer "am start"
 // con -s responde "device '<target>' not found" (no "device offline"). El
 // auto-AddRemote debe reconectar igual y reintentar, no esperar 20 s.
-func TestAddRemoteReconnectsWhenADBTargetNotYetKnown(t *testing.T) {
+func TestAddRemoteRetriesWhenADBTargetNotYetKnown(t *testing.T) {
 	logs := captureADBLogs(t)
 	const target = "192.0.2.99:5555"
 	calls := stubADB(t,
 		adbReply{err: fmt.Errorf("adb: device '%s' not found", target)},
-		adbReply{output: []byte("disconnected " + target)},
-		adbReply{output: []byte("connected to " + target)},
+		adbReply{err: fmt.Errorf("adb: device '%s' not found", target)},
 		adbReply{output: []byte("Starting: Intent { act=com.xiaomi.mitv.settings.ADD_REMOTE }")},
 	)
 	if err := adbStartAddRemote(context.Background(), target, time.Now().Add(10*time.Second)); err != nil {
-		t.Fatalf("addremote must succeed after reconnect: %v", err)
+		t.Fatalf("addremote must succeed after retries: %v", err)
 	}
-	if len(*calls) != 4 {
-		t.Fatalf("adb calls=%d, want 4: %q", len(*calls), *calls)
+	if len(*calls) != 3 {
+		t.Fatalf("adb calls=%d, want 3: %q", len(*calls), *calls)
 	}
-	first := strings.Join((*calls)[0], " ")
-	if !strings.Contains(first, " am start ") || !strings.Contains(first, addRemoteAction) {
-		t.Fatalf("first call must be am start: %q", (*calls)[0])
-	}
-	if !strings.Contains(strings.Join((*calls)[1], " "), "disconnect") ||
-		!strings.Contains(strings.Join((*calls)[2], " "), "connect") {
-		t.Fatalf("expected disconnect/connect retry: %q", *calls)
-	}
-	if !strings.Contains(strings.Join((*calls)[3], " "), " am start ") {
-		t.Fatalf("last call must retry am start: %q", (*calls)[3])
+	for i, call := range *calls {
+		if !strings.Contains(strings.Join(call, " "), " am start ") || !strings.Contains(strings.Join(call, " "), addRemoteAction) {
+			t.Fatalf("call %d must retry am start: %q", i, call)
+		}
 	}
 	text := logs.String()
-	for _, want := range []string{"HOGPD_ADB_ADDREMOTE_START", "HOGPD_ADB_RECONNECT_OK", "HOGPD_ADB_ADDREMOTE_OK"} {
+	for _, want := range []string{"HOGPD_ADB_ADDREMOTE_START", "HOGPD_ADB_SETTLE", "HOGPD_ADB_ADDREMOTE_OK"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in logs:\n%s", want, text)
 		}
 	}
+	if strings.Contains(text, "HOGPD_ADB_RECONNECT_OK") {
+		t.Fatalf("the no-op reconnect marker must not be used:\n%s", text)
+	}
 }
 
-func TestADBReconnectDoesNotClaimSuccessWhenDisconnectFails(t *testing.T) {
+func TestReadPasskeyADBRetriesAfterOffline(t *testing.T) {
 	logs := captureADBLogs(t)
 	const target = "10.23.4.5:5555"
 	stubADB(t,
 		adbReply{output: []byte("connected to " + target + "\n")},
 		adbReply{err: fmt.Errorf("ADB command failed: adb: device offline")},
-		adbReply{err: fmt.Errorf("ADB command failed: device not found")},
-		adbReply{output: []byte("connected to " + target + "\n")},
 		adbReply{output: []byte(`<hierarchy><node text="012345"/></hierarchy>`)},
 	)
-	if got, err := readPasskeyADB(target, 3*time.Second, nil); err != nil || got != 12345 {
+	if got, err := readPasskeyADB(target, 5*time.Second, nil); err != nil || got != 12345 {
 		t.Fatalf("passkey=%d err=%v, want the retry to continue", got, err)
 	}
 	text := logs.String()
-	if !strings.Contains(text, "HOGPD_ADB_RECONNECT_FAILED stage=disconnect") {
-		t.Fatalf("disconnect failure must be logged:\n%s", text)
+	if !strings.Contains(text, "HOGPD_ADB_SETTLE") {
+		t.Fatalf("offline retry must settle before the next attempt:\n%s", text)
 	}
 	if strings.Contains(text, "HOGPD_ADB_RECONNECT_OK") {
 		t.Fatalf("a partial reconnect must not be reported as OK:\n%s", text)
