@@ -161,9 +161,6 @@ func decodeKeyRequest(body io.Reader) (string, *apiError) {
 	if req.Name == "" {
 		return "", &apiError{Status: 400, Code: "missing_name"}
 	}
-	if powerRequested(req.Name) {
-		return "", &apiError{Status: 403, Code: "power_disabled", Reason: "power is out of scope until a physical arrow is verified"}
-	}
 	if _, ok := lookupKey(req.Name); !ok {
 		return "", &apiError{Status: 400, Code: "unknown_key"}
 	}
