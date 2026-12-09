@@ -12,9 +12,11 @@ func (d *daemon) refresh() {
 	ownerStale := d.bluezOwnerChanged()
 	snap := d.obs.snapshot()
 	subscribed := d.report.subscribed.Load()
+	now := time.Now()
 
 	d.mu.Lock()
 	prevBlocked, prevBonded, prevStale := d.blocked, d.bonded, d.bluezStale
+	prevSubscribed := d.subscribedSeen
 	if ownerStale {
 		d.bluezStale = true
 	}
@@ -53,6 +55,14 @@ func (d *daemon) refresh() {
 			})
 		}
 	}
+	if subscribed && !prevSubscribed {
+		d.lastSubscribedAt = now
+		d.silentRecoveryAttemptAt = time.Time{}
+	}
+	if !subscribed && prevSubscribed {
+		d.silentRecoveryAttemptAt = time.Time{}
+	}
+	d.subscribedSeen = subscribed
 	blocked, nowBonded, nowStale := d.blocked, d.bonded, d.bluezStale
 	d.mu.Unlock()
 	if !prevStale && nowStale {
@@ -117,6 +127,7 @@ func (d *daemon) monitor() {
 		d.commissionCheck()
 		d.maybeStartAddRemote(time.Now())
 		d.maybeAutoRecoverStaleBond(time.Now())
+		d.maybeAutoRecoverSilent(time.Now())
 
 		snap := d.obs.snapshot()
 		d.mu.Lock()

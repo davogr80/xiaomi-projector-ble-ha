@@ -163,3 +163,103 @@ func TestMaybeAutoRecoverStaleBondDoesNotRepairWhenRemoveFails(t *testing.T) {
 		t.Fatal("must not open a commission window when the bond removal itself failed")
 	}
 }
+
+func stubFreshCommission(t *testing.T) *int {
+	t.Helper()
+	calls := new(int)
+	prev := startFreshADBCommission
+	startFreshADBCommission = func(_ *daemon) *apiError {
+		*calls++
+		return nil
+	}
+	t.Cleanup(func() { startFreshADBCommission = prev })
+	return calls
+}
+
+func TestMaybeAutoRecoverSilentLossStartsCommission(t *testing.T) {
+	removeCalls := stubRemoveDevice(t, nil)
+	commissionCalls := stubFreshCommission(t)
+	now := time.Now()
+	d := &daemon{
+		obs:                     &linkObserver{},
+		bonded:                  true,
+		adbTarget:               "10.23.4.5:5555",
+		autoRebond:              true,
+		lastSubscribedAt:        now.Add(-time.Minute),
+		silentRecoveryAttemptAt: now.Add(-2 * time.Minute),
+		report:                  &arrowReport{},
+	}
+	d.maybeAutoRecoverSilent(now)
+	if *removeCalls != 1 {
+		t.Fatalf("removeBond calls = %d, want 1", *removeCalls)
+	}
+	if *commissionCalls != 1 {
+		t.Fatalf("commission calls = %d, want 1", *commissionCalls)
+	}
+	// Backoff prevents a second attempt immediately.
+	d.maybeAutoRecoverSilent(now.Add(time.Second))
+	if *removeCalls != 1 || *commissionCalls != 1 {
+		t.Fatalf("backoff failed: remove=%d commission=%d", *removeCalls, *commissionCalls)
+	}
+}
+
+func TestMaybeAutoRecoverSilentLossIgnoresOldSubscription(t *testing.T) {
+	removeCalls := stubRemoveDevice(t, nil)
+	commissionCalls := stubFreshCommission(t)
+	now := time.Now()
+	d := &daemon{
+		obs:                     &linkObserver{},
+		bonded:                  true,
+		adbTarget:               "10.23.4.5:5555",
+		autoRebond:              true,
+		lastSubscribedAt:        now.Add(-31 * time.Minute),
+		silentRecoveryAttemptAt: now.Add(-2 * time.Minute),
+		report:                  &arrowReport{},
+	}
+	d.maybeAutoRecoverSilent(now)
+	if *removeCalls != 0 || *commissionCalls != 0 {
+		t.Fatalf("must not re-pair an old peer: remove=%d commission=%d", *removeCalls, *commissionCalls)
+	}
+}
+
+func TestMaybeAutoRecoverSilentLossSkipsWhenConnected(t *testing.T) {
+	removeCalls := stubRemoveDevice(t, nil)
+	commissionCalls := stubFreshCommission(t)
+	now := time.Now()
+	d := &daemon{
+		obs:                     &linkObserver{},
+		bonded:                  true,
+		connected:               true,
+		adbTarget:               "10.23.4.5:5555",
+		autoRebond:              true,
+		lastSubscribedAt:        now.Add(-time.Minute),
+		silentRecoveryAttemptAt: now.Add(-2 * time.Minute),
+		report:                  &arrowReport{},
+	}
+	d.maybeAutoRecoverSilent(now)
+	if *removeCalls != 0 || *commissionCalls != 0 {
+		t.Fatalf("must not re-pair an active link: remove=%d commission=%d", *removeCalls, *commissionCalls)
+	}
+}
+
+func TestMaybeAutoRecoverSilentLossStartsCommissionWithoutBond(t *testing.T) {
+	removeCalls := stubRemoveDevice(t, nil)
+	commissionCalls := stubFreshCommission(t)
+	now := time.Now()
+	d := &daemon{
+		obs:                     &linkObserver{},
+		bonded:                  false,
+		adbTarget:               "10.23.4.5:5555",
+		autoRebond:              true,
+		lastSubscribedAt:        now.Add(-time.Minute),
+		silentRecoveryAttemptAt: now.Add(-2 * time.Minute),
+		report:                  &arrowReport{},
+	}
+	d.maybeAutoRecoverSilent(now)
+	if *removeCalls != 0 {
+		t.Fatalf("must not remove a bond that does not exist: %d", *removeCalls)
+	}
+	if *commissionCalls != 1 {
+		t.Fatalf("commission calls = %d, want 1", *commissionCalls)
+	}
+}

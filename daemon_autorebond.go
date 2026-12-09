@@ -31,6 +31,13 @@ const (
 	// re-pair. It must comfortably cover the native ADB passkey read, which
 	// can itself wait up to 60s per attempt (see daemon_adb.go).
 	autoRecoveryWindow = 90 * time.Second
+	// silentLossTimeout is how long a bond that was recently subscribed may
+	// stay unconnected/unsubscribed before the watchdog re-pairs. It must be
+	// longer than a normal BLE reconnect but shorter than a user noticing.
+	silentLossTimeout = 60 * time.Second
+	// silentSubscriptionWindow bounds how recent a subscription must be for
+	// the watchdog to trust that the projector was actually in use.
+	silentSubscriptionWindow = 30 * time.Minute
 )
 
 // removeDeviceDBus is the real BlueZ call, overridden in tests so the gating
@@ -88,6 +95,59 @@ func (d *daemon) maybeAutoRecoverStaleBond(now time.Time) {
 	// The short-lived links that triggered the storm were evidence against
 	// the OLD bond; they must not also veto advertising for the fresh
 	// window about to open.
+	d.obs.clearStorm()
+	if apiErr := startFreshADBCommission(d); apiErr != nil {
+		fmt.Printf("HOGPD_AUTO_RECOVERY_COMMISSION_FAILED detail=%q\n", apiErr.Reason)
+		return
+	}
+	fmt.Println("HOGPD_AUTO_RECOVERY_COMMISSION_STARTED")
+}
+
+// maybeAutoRecoverSilent handles the failure the storm detector cannot see:
+// the bond is still present but the link never returns and nobody is
+// subscribing. It only acts if the peer was subscribed recently, so a
+// projector that has been off for hours is not re-commissioned. It reuses the
+// same remove+commission path as the storm recovery, with its own 60 s grace.
+func (d *daemon) maybeAutoRecoverSilent(now time.Time) {
+	d.mu.Lock()
+	if !d.autoRebond || d.adbTarget == "" || d.commissioning || d.bluezStale || d.quietActive(now) {
+		d.mu.Unlock()
+		return
+	}
+	if now.Before(d.lastAutoRecoveryAt.Add(autoRecoveryBackoff)) {
+		d.mu.Unlock()
+		return
+	}
+	if d.connected || d.report.subscribed.Load() {
+		d.silentRecoveryAttemptAt = time.Time{}
+		d.mu.Unlock()
+		return
+	}
+	if d.lastSubscribedAt.IsZero() || now.Sub(d.lastSubscribedAt) > silentSubscriptionWindow {
+		d.mu.Unlock()
+		return
+	}
+	if d.silentRecoveryAttemptAt.IsZero() {
+		d.silentRecoveryAttemptAt = now
+		d.mu.Unlock()
+		return
+	}
+	if now.Sub(d.silentRecoveryAttemptAt) < silentLossTimeout {
+		d.mu.Unlock()
+		return
+	}
+	d.lastAutoRecoveryAt = now
+	d.silentRecoveryAttemptAt = time.Time{}
+	d.mu.Unlock()
+
+	fmt.Println("HOGPD_AUTO_RECOVERY_START reason=silent_loss")
+	if d.bonded {
+		if err := d.removeBond(); err != nil {
+			fmt.Printf("HOGPD_AUTO_RECOVERY_REMOVE_FAILED detail=%q\n", adbSanitize(err.Error()))
+			return
+		}
+		fmt.Println("HOGPD_BOND_REMOVED")
+	}
 	d.obs.clearStorm()
 	if apiErr := startFreshADBCommission(d); apiErr != nil {
 		fmt.Printf("HOGPD_AUTO_RECOVERY_COMMISSION_FAILED detail=%q\n", apiErr.Reason)
