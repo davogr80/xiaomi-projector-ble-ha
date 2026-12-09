@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.4.0"
+const daemonVersion = "0.4.2"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
