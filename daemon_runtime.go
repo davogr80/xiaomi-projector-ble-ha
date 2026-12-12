@@ -136,6 +136,10 @@ type daemon struct {
 	advWant             func(bool)
 	owner               func() (string, error)
 	withdrawAdvertising func() error
+
+	// addAdvertisingAttempt lets tests exercise the ENOMEM-retry logic in
+	// addAdvertising without a live MGMT socket. nil in production.
+	addAdvertisingAttempt func() error
 }
 
 // peerFacts reads the peer view from BlueZ, or from the injected source in

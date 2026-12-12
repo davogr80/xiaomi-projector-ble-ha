@@ -333,10 +333,18 @@ func (d *daemon) mgmt() (int, error) {
 	return fd, nil
 }
 
-func (d *daemon) addAdvertising() error {
-	fd, err := d.mgmt()
-	if err != nil {
-		return err
+// addAdvertisingParams issues MGMT Add Advertising (0x0054), falling back to
+// the legacy flag set on the first failure. It is the half of addAdvertising
+// that can return "cannot allocate memory" (MGMT_STATUS_NO_RESOURCES) when
+// the controller's advertising-instance table still holds an entry from a
+// previous cycle that Remove Advertising has not fully drained yet — the
+// failure observed in the field during 2026-12-12's reconnect churn (see
+// docs/field-notes.md §10.1). Field evidence showed this is transient: a
+// Remove Advertising on the same instance followed by one retry clears it
+// without ever touching the bond, so callers get one retry before giving up.
+func (d *daemon) addAdvertisingParams(fd int) error {
+	if d.addAdvertisingAttempt != nil {
+		return d.addAdvertisingAttempt()
 	}
 	params := daemonAdvertisingParams()
 	if _, err := request(fd, 0x0054, params); err != nil {
@@ -345,6 +353,26 @@ func (d *daemon) addAdvertising() error {
 		// expiration", so behaviour stays non-expiring.
 		fmt.Println("HOGPD_ADVERTISING_FLAGS_FALLBACK reason=", err)
 		if _, err := request(fd, 0x0054, legacyAdvertisingParams()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *daemon) addAdvertising() error {
+	fd, err := d.mgmt()
+	if err != nil {
+		return err
+	}
+	if err := d.addAdvertisingParams(fd); err != nil {
+		// Defensively drop whatever instance the controller thinks it still
+		// holds and retry once. Remove Advertising on an instance that was
+		// never added is expected to fail harmlessly (same assumption mgmt()
+		// already makes on open), so this is safe even when the first
+		// failure had nothing to do with a stuck instance.
+		fmt.Println("HOGPD_ADVERTISING_RETRY reason=", err)
+		_, _ = request(fd, 0x003f, []byte{advInstance})
+		if err := d.addAdvertisingParams(fd); err != nil {
 			return err
 		}
 	}

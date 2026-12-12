@@ -706,3 +706,23 @@ Arreglo: opción `ha_adb_entity` (p. ej. `media_player.android_tv_192_168_1_199`
 Los comandos shell se retransmiten por `androidtv.adb_command` (Supervisor
 proxy, requiere `homeassistant_api: true`). Validado en campo: ADDREMOTE_OK al
 primer intento, PASSKEY_FOUND en ~3,5 s, bond y suscripción HOGP completados.
+
+## §10.1 — Pérdida de vínculo por agotamiento de instancias de advertising (12/12/2026, 17:29 CET)
+
+**Síntoma:** el mando dejaba de responder teclas; `GET /state` mostraba `connected: false, subscribed: false, blocked: "link_not_tracked"` con el bond intacto (`bonded: true`, confirmado también con `bluetoothctl info` → `Bonded: yes`).
+
+**Causa real (confirmada en logs, no especulación):** `ha apps logs a8434a44_hogpd` mostraba, en bucle:
+```
+HOGPD_ADVERTISING_FLAGS_FALLBACK reason= cannot allocate memory
+HOGPD_ADVERTISING_FAILED cannot allocate memory
+HOGPD_BLOCKED reason=not_subscribed
+HOGPD_SUBSCRIPTION_STALE
+```
+intercalado con el proyector mandando `SMP PAIRING_REQUEST` repetidos (io_cap=KeyboardDisplay, bonding=1) en vez de reconectar directo al bond existente, cada uno cortado en milisegundos (`DISCONNECTED reason=0x13`). `free -m` en el host mostraba RAM de sobra (3.3GB libres): el "cannot allocate memory" no es RAM del sistema, es `MGMT_STATUS_NO_RESOURCES` del controlador Bluetooth al pedir Add Advertising (opcode 0x0054) mientras la instancia de advertising previa seguía reservada — probablemente porque el Remove Advertising del ciclo anterior no había drenado a tiempo en medio del churn de reconexión que el propio proyector generaba.
+
+**Arreglo de campo inmediato:** `ha apps restart a8434a44_hogpd` (solo el add-on, nunca `bluetooth.service` ni HAOS). Verificado: bond conservado, reconexión y suscripción en ~10s, tecla real aceptada.
+
+**Arreglo de código (0.4.14):** `addAdvertising` en `hogpd.go` ahora reintenta una vez: si el primer Add Advertising falla (con o sin el fallback de flags legacy), emite un Remove Advertising (0x003f) sobre la misma instancia para soltar lo que el controlador tuviera retenido, y vuelve a intentar el Add una sola vez antes de rendirse y loguear `HOGPD_ADVERTISING_FAILED` como antes. Nuevo log intermedio: `HOGPD_ADVERTISING_RETRY reason=...`. Cubierto por `TestAddAdvertisingRetriesOnceAfterStuckInstance` y `TestAddAdvertisingGivesUpAfterOneRetry` en `daemon_advertising_retry_test.go`, usando el nuevo hook de test `addAdvertisingAttempt` (mismo patrón que `withdrawAdvertising`) para no requerir una toma HCI real. No reintenta más de una vez: un controlador genuinamente sin recursos debe seguir fallando visible, no entrar en un bucle silencioso.
+
+**Sin resolver (pendiente):** por qué el proyector manda `PAIRING_REQUEST` repetidos en vez de reconectar directo — puede ser el origen real de la cascada. Si vuelve a ocurrir con 0.4.14 instalada, comprobar primero si el nuevo retry evitó el bloqueo (buscar `HOGPD_ADVERTISING_RETRY` seguido de `HOGPD_ADVERTISING_ON` en los logs) antes de reiniciar el add-on a mano.
+
