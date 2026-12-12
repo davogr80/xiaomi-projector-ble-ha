@@ -1,0 +1,14 @@
+name: Xiaomi wake - isolated test
+version: "0.1.0"
+slug: wakeprobe
+description: One timed MGMT advertisement without resetting BlueZ. Inert until configured.
+arch: [aarch64]
+startup: once
+boot: manual
+init: false
+host_network: true
+privileged: [NET_ADMIN, NET_RAW]
+options:
+  payload: ""
+schema:
+  payload: str?
