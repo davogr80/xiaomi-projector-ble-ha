@@ -247,6 +247,9 @@ func runADB(ctx context.Context, timeout time.Duration, args ...string) ([]byte,
 	case len(args) == 2 && (args[0] == "connect" || args[0] == "disconnect"):
 		return nil, nil
 	case len(args) >= 4 && args[0] == "-s" && args[2] == "shell":
+		if haADB.entity != "" {
+			return haADBShell(cmdCtx, strings.Join(args[3:], " "))
+		}
 		return nativeADBShell(cmdCtx, args[1], strings.Join(args[3:], " "))
 	default:
 		return nil, fmt.Errorf("adb: unsupported invocation %v", args)

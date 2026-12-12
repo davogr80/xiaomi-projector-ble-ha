@@ -1,5 +1,5 @@
 name: "Mando Bluetooth Xiaomi (HOGP)"
-version: "0.4.2"
+version: "0.4.3"
 slug: "hogpd"
 description: "Mando BLE HID para Xiaomi MiProjLAS2: flechas, volumen y menú; alta Passkey, ADB o Just Works. Experimental, sin validar en campo: reconexión ADB y Just Works."
 url: "https://github.com/davogr80/xiaomi-projector-ble-ha"
@@ -10,6 +10,7 @@ boot: auto
 init: false
 host_network: true
 host_dbus: true
+homeassistant_api: true
 full_access: true
 # stdin habilita hassio.app_stdin/addon_stdin: entrega el passkey cuando el
 # operador no tiene vía de red a la FIFO 0600 ni a la API loopback (p.ej. el
@@ -40,6 +41,7 @@ options:
   commission_window: 5
   pairing_method: passkey
   adb_target: ""
+  ha_adb_entity: ""
   auto_rebond: true
 schema:
   peer: str
@@ -49,4 +51,5 @@ schema:
   commission_window: int(1,60)
   pairing_method: list(passkey|justworks|adb)
   adb_target: str
+  ha_adb_entity: str?
   auto_rebond: bool

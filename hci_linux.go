@@ -36,6 +36,7 @@ func main() {
 	pairingMethod := flag.String("pairing-method", pairingPasskey, "método de alta con --commission: passkey, justworks o adb")
 	passkeyFIFO := flag.String("passkey-fifo", "/run/hogpd-passkey.fifo", "FIFO 0600 para introducir el passkey sin argv ni logs")
 	adbTarget := flag.String("adb-target", "", "destino ADB IPv4 privado host:puerto para pairing-method=adb")
+	haADBEntity := flag.String("ha-adb-entity", "", "entidad media_player de androidtv: los comandos ADB pasan por HA (adbd solo admite una sesión TCP)")
 	autoRebond := flag.Bool("auto-rebond", false, "si una reconexion con el bond existente entra en storm (varios enlaces cortos seguidos), borrar el vinculo y reabrir una ventana de alta ADB en automatico, sin intervencion humana; requiere --adb-target")
 	advNoCoD := flag.Bool("adv-no-cod", false, "omitir Class of Device del anuncio de emparejamiento")
 	flag.Parse()
@@ -70,6 +71,10 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
+	}
+	if err := configureHAADB(*haADBEntity); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
 	if *autoRebond && *adbTarget == "" {
 		fmt.Fprintln(os.Stderr, "--auto-rebond requiere --adb-target (necesita leer el PIN sin intervención humana)")

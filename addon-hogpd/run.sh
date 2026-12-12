@@ -28,6 +28,12 @@ if bashio::config.has_value 'adb_target'; then
     # tras verificar en campo 2026-11-29 que el cliente adb de Alpine no era
     # fiable incluso con el servidor ya corriendo). Solo persiste la clave
     # bajo /data/.android/adbkey, ya autorizada en el proyector.
+    # El adbd del proyector solo admite una sesión TCP y la integración
+    # androidtv de HA la ocupa siempre: con ha_adb_entity los comandos ADB
+    # se retransmiten por HA (androidtv.adb_command) en vez de abrir otra.
+    if bashio::config.has_value 'ha_adb_entity'; then
+        set -- "$@" --ha-adb-entity="$(bashio::config 'ha_adb_entity')"
+    fi
     if bashio::config.true 'auto_rebond'; then
         set -- "$@" --auto-rebond
         bashio::log.warning "HOGPD_AUTO_REBOND habilitado: ante un ciclo de reconexion inestable, el daemon borrara el vinculo y reempareja solo por ADB"
