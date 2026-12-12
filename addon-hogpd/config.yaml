@@ -1,5 +1,5 @@
 name: "Mando Bluetooth Xiaomi (HOGP)"
-version: "0.4.4"
+version: "0.4.5"
 slug: "hogpd"
 description: "Mando BLE HID para Xiaomi MiProjLAS2: flechas, volumen y menú; alta Passkey, ADB o Just Works. Experimental, sin validar en campo: reconexión ADB y Just Works."
 url: "https://github.com/davogr80/xiaomi-projector-ble-ha"
