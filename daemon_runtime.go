@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.4.8"
+const daemonVersion = "0.4.9"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
@@ -112,6 +112,9 @@ type daemon struct {
 	kickLastAt      time.Time
 	kickPausedUntil time.Time
 	kickCount       int
+
+	// maybeRecoverUnsubscribed state (daemon_unsub_recover.go).
+	unsubLinkedSince time.Time
 	// silentRecoveryAttemptAt bounds the wait before a silent loss triggers
 	// one recovery attempt; it is reset when the subscription returns.
 	silentRecoveryAttemptAt time.Time
