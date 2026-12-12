@@ -9,7 +9,7 @@ ARG BUILD_VERSION=0.4.5
 # clon viejo aunque hubiera commits nuevos en GitHub. Fijar el SHA cambia el
 # texto de esta instruccion en cada despliegue real y revienta el cache.
 ARG REPO_URL=https://github.com/davogr80/xiaomi-projector-ble-ha.git
-ARG REPO_REF=9aa680391f91ad2a214c733f6bbf89a782649e9a
+ARG REPO_REF=950f1e5ce5f80389c9ffa3a6f88cf55520732656
 
 # --- builder: clona el repo y compila el binario Linux/ARM64 desde el fuente.
 FROM ${GO_BUILD_IMAGE} AS builder
