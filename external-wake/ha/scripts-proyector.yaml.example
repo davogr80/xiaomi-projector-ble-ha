@@ -19,10 +19,35 @@ proyector_apagar:
       timeout:
         seconds: 30
       continue_on_timeout: false
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ states(''media_player.android_tv_projector'') not in
+          [''off'', ''standby'', ''unavailable'', ''unknown''] }}'
+      sequence:
+      - action: rest_command.hogpd_state
+        response_variable: hogpd_state
+      - if:
+        - condition: template
+          value_template: '{{ hogpd_state.content.bonded and hogpd_state.content.connected
+            }}'
+        then:
+        - action: rest_command.hogpd_key
+          data:
+            key: power
+        - wait_template: '{{ states(''media_player.android_tv_projector'') in [''off'',
+            ''standby'', ''unavailable'', ''unknown''] }}'
+          timeout:
+            seconds: 15
+          continue_on_timeout: true
+    default: []
+  # Apagado preferente: Bluetooth (HOGP `power`) con reintento de hasta 15s.
+  # ADB (keyevent 26) queda como respaldo automático solo si el proyector
+  # seguía encendido tras el intento BLE, o si HOGPD no estaba bonded+connected.
   - if:
     - condition: template
-      value_template: '{{ states("media_player.android_tv_projector") not in ["off",
-        "standby", "unavailable", "unknown"] }}'
+      value_template: '{{ states(''media_player.android_tv_projector'') not in
+        [''off'', ''standby'', ''unavailable'', ''unknown''] }}'
     then:
     - action: androidtv.adb_command
       target:
