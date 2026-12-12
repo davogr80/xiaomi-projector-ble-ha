@@ -87,9 +87,30 @@ var adbAliveProbe = func(ctx context.Context, target string, deadline time.Time)
 //     to the CURRENT bond is not working;
 //   - the backoff since the last attempt has elapsed.
 func (d *daemon) maybeAutoRecoverStaleBond(now time.Time) {
-	storming := d.obs.observability(now).storm
+	obs := d.obs.observability(now)
+	// peerRebondSuspected acts on the same SMP evidence GET /state already
+	// surfaces (daemon_runtime.go), but at a higher bar: two FULL Pairing
+	// Request/Failed round trips (4 raw events: request, failed, request,
+	// failed) within rebondWindow, never reaching a subscription. Field
+	// evidence from a real HCI capture (docs/field-notes.md §10.2,
+	// 2026-12-12) confirms this exact signature IS the stale-peer-bond
+	// failure: the Pi's own Security Request gets answered with a fresh
+	// Pairing Request instead of re-encryption, and the Pi then rejects it
+	// (Pairing Failed: Pairing Not Supported) because it still considers
+	// the existing bond valid. Waiting for the storm detector's full
+	// stormWindow of completed short-lived disconnect cycles to also fire
+	// cost several extra minutes of the same loop in the field; acting on
+	// this more specific signal recovers much faster. The bar is doubled
+	// from GET /state's informational recentSMP>=2 (which is fine as a
+	// single-request-glitch early warning for a human to read) precisely
+	// because this path removes the bond automatically: one bad exchange
+	// is not evidence of a repeating loop, exactly as the storm detector's
+	// own "a single bad link is not evidence" rule already holds.
+	const recentSMPActionThreshold = 4
+	peerRebondSuspected := d.report != nil && !d.report.subscribed.Load() && obs.recentSMP >= recentSMPActionThreshold
+	triggered := obs.storm || peerRebondSuspected
 	d.mu.Lock()
-	if !storming || !d.autoRebond || d.adbTarget == "" || d.commissioning || !d.bonded ||
+	if !triggered || !d.autoRebond || d.adbTarget == "" || d.commissioning || !d.bonded ||
 		now.Before(d.lastAutoRecoveryAt.Add(autoRecoveryBackoff)) {
 		d.mu.Unlock()
 		return
@@ -97,7 +118,11 @@ func (d *daemon) maybeAutoRecoverStaleBond(now time.Time) {
 	d.lastAutoRecoveryAt = now
 	d.mu.Unlock()
 
-	fmt.Println("HOGPD_AUTO_RECOVERY_START reason=reconnect_storm")
+	reason := "reconnect_storm"
+	if !obs.storm {
+		reason = "peer_rebond_suspected"
+	}
+	fmt.Printf("HOGPD_AUTO_RECOVERY_START reason=%s\n", reason)
 	if err := d.removeBond(); err != nil {
 		fmt.Printf("HOGPD_AUTO_RECOVERY_REMOVE_FAILED detail=%q\n", adbSanitize(err.Error()))
 		return

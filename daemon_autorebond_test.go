@@ -137,6 +137,81 @@ func TestMaybeAutoRecoverStaleBondRemovesTheBondAndStartsFreshCommission(t *test
 	}
 }
 
+// TestMaybeAutoRecoverStaleBondActsOnPeerRebondSuspectedBeforeFullStorm
+// exercises the faster signal added after the 2026-12-12 field incident: two
+// SMP Pairing Request/Failed round trips within rebondWindow (the exact
+// signature confirmed in a real HCI capture, docs/field-notes.md §10.2) must
+// trigger recovery even when the slower storm detector (which needs
+// stormWindow completed short-lived disconnect cycles) has not fired yet.
+func TestMaybeAutoRecoverStaleBondActsOnPeerRebondSuspectedBeforeFullStorm(t *testing.T) {
+	removeCalls := stubRemoveDevice(t, nil)
+	commissionCalls := stubFreshCommission(t)
+	now := time.Now()
+	obs := &linkObserver{}
+	obs.noteSMP(0x01, now)
+	obs.noteSMP(0x05, now)
+	obs.noteSMP(0x01, now.Add(time.Second))
+	obs.noteSMP(0x05, now.Add(time.Second))
+	obs.noteSMP(0x01, now.Add(2*time.Second))
+	obs.noteSMP(0x05, now.Add(2*time.Second))
+	obs.noteSMP(0x01, now.Add(3*time.Second))
+	obs.noteSMP(0x05, now.Add(3*time.Second))
+	if obs.observability(now.Add(3 * time.Second)).storm {
+		t.Fatal("test setup must not accidentally also satisfy the storm detector")
+	}
+	d := &daemon{obs: obs, bonded: true, adbTarget: "10.23.4.5:5555", autoRebond: true,
+		report: &arrowReport{}}
+	d.maybeAutoRecoverStaleBond(now.Add(3 * time.Second))
+	if *removeCalls != 1 {
+		t.Fatalf("removeBond calls = %d, want 1: peer_rebond_suspected must act without waiting for a full storm", *removeCalls)
+	}
+	if *commissionCalls != 1 {
+		t.Fatalf("commission calls = %d, want 1", *commissionCalls)
+	}
+}
+
+// TestMaybeAutoRecoverStaleBondIgnoresSingleSMPRoundTrip ensures one Pairing
+// Request/Failed exchange alone is still not enough evidence for an
+// automatic, irreversible bond removal — the action threshold is
+// deliberately higher than GET /state's informational recentSMP>=2.
+func TestMaybeAutoRecoverStaleBondIgnoresSingleSMPRoundTrip(t *testing.T) {
+	calls := stubRemoveDevice(t, nil)
+	now := time.Now()
+	obs := &linkObserver{}
+	obs.noteSMP(0x01, now)
+	obs.noteSMP(0x05, now)
+	d := &daemon{obs: obs, bonded: true, adbTarget: "10.23.4.5:5555", autoRebond: true,
+		report: &arrowReport{}}
+	d.maybeAutoRecoverStaleBond(now)
+	if *calls != 0 {
+		t.Fatal("a single SMP round trip is not evidence of a rebond loop")
+	}
+}
+
+// TestMaybeAutoRecoverStaleBondIgnoresSMPAfterSubscription: once subscribed,
+// earlier retries are stale evidence (same rule noteSubscribed already
+// documents for the storm path).
+func TestMaybeAutoRecoverStaleBondIgnoresSMPAfterSubscription(t *testing.T) {
+	calls := stubRemoveDevice(t, nil)
+	now := time.Now()
+	obs := &linkObserver{}
+	obs.noteSMP(0x01, now)
+	obs.noteSMP(0x05, now)
+	obs.noteSMP(0x01, now.Add(time.Second))
+	obs.noteSMP(0x05, now.Add(time.Second))
+	obs.noteSMP(0x01, now.Add(2*time.Second))
+	obs.noteSMP(0x05, now.Add(2*time.Second))
+	obs.noteSMP(0x01, now.Add(3*time.Second))
+	obs.noteSMP(0x05, now.Add(3*time.Second))
+	report := &arrowReport{}
+	report.subscribed.Store(true)
+	d := &daemon{obs: obs, bonded: true, adbTarget: "10.23.4.5:5555", autoRebond: true, report: report}
+	d.maybeAutoRecoverStaleBond(now.Add(3 * time.Second))
+	if *calls != 0 {
+		t.Fatal("must not act on stale SMP evidence once the peer is already subscribed")
+	}
+}
+
 func TestMaybeAutoRecoverStaleBondLogsButDoesNotFailOnCommissionError(t *testing.T) {
 	stubRemoveDevice(t, nil)
 	prevStart := startFreshADBCommission

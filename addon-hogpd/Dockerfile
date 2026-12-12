@@ -1,6 +1,6 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base:3.20
 ARG GO_BUILD_IMAGE=golang:1.26-alpine
-ARG BUILD_VERSION=0.4.14
+ARG BUILD_VERSION=0.4.15
 # Supervisor usa esta carpeta (addon-hogpd/) como contexto de build, no la raiz
 # del repo, asi que el codigo Go no esta disponible por COPY local. Por eso el
 # builder clona el propio repo de GitHub en build-time y compila desde ahi.

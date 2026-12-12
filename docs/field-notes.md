@@ -726,3 +726,22 @@ intercalado con el proyector mandando `SMP PAIRING_REQUEST` repetidos (io_cap=Ke
 
 **Sin resolver (pendiente):** por qué el proyector manda `PAIRING_REQUEST` repetidos en vez de reconectar directo — puede ser el origen real de la cascada. Si vuelve a ocurrir con 0.4.14 instalada, comprobar primero si el nuevo retry evitó el bloqueo (buscar `HOGPD_ADVERTISING_RETRY` seguido de `HOGPD_ADVERTISING_ON` en los logs) antes de reiniciar el add-on a mano.
 
+
+## §10.2 — Recuperación más rápida: actuar en el fallo de SMP, no esperar al storm completo (0.4.15, 13/12/2026)
+
+Con el proyector rooteado (TWRP/Magisk, confirmado por David) se extrajo `/data/misc/bluedroid/bt_config.xml` y la captura `btsnoop_hci_last.cfa` (vía `su -c gzip|base64` a través de `androidtv.adb_command` de HA, sin necesitar un ADB nuevo autorizado desde fuera). Decodificada con `tshark`, la secuencia exacta del fallo es:
+
+```
+Pi → Proyector:  Security Request (Bonding, MITM, SecureConnection)
+Proyector → Pi:  Pairing Request   (pide emparejar de cero)
+Pi → Proyector:  Pairing Failed: Pairing Not Supported
+```
+
+Confirma de forma definitiva (no por inferencia) que el lado que pierde la clave es siempre el **proyector**: la Pi reutiliza correctamente su LTK con un `Security Request` normal; el proyector, en vez de cifrar con la suya, pide un `Pairing Request` nuevo — señal de que su copia de la clave ya no es válida; la Pi rechaza ese intento porque considera el vínculo vigente. No se encontró el disparador exacto de por qué el proyector pierde su LTK (los tombstones de ese día eran solo `ip`/`grep` con SIGPIPE de comandos de diagnóstico propios, no crashes de Bluetooth reales).
+
+Como el disparador en el proyector sigue sin poder arreglarse (firmware sin soporte, sin OTA disponible), el margen de mejora real está en **la velocidad de reacción de la Pi**: antes, `maybeAutoRecoverStaleBond` solo actuaba cuando el detector de storm completaba `stormWindow` (3) ciclos completos de conexión/desconexión corta + `stormCooldown` (30s) — en el incidente real tardó varios minutos en dispararse. La captura HCI confirma que la señal `peer_rebond_suspected` (ya expuesta en `GET /state`: `recentSMP>=2` SMP events sin llegar a suscribirse) es la MISMA evidencia, pero disponible mucho antes.
+
+0.4.15 añade esa vía rápida en `maybeAutoRecoverStaleBond`: actúa también con `recentSMP>=4` (dos ciclos completos Request+Failed, el doble del umbral informativo de `GET /state`, precisamente porque aquí la acción es borrar el vínculo de forma automática e irreversible — un solo intercambio fallido no es evidencia suficiente, igual que ya exigía el detector de storm). Log nuevo: `HOGPD_AUTO_RECOVERY_START reason=peer_rebond_suspected` (antes solo `reason=reconnect_storm`). Cubierto por tests nuevos en `daemon_autorebond_test.go` (`TestMaybeAutoRecoverStaleBondActsOnPeerRebondSuspectedBeforeFullStorm`, `TestMaybeAutoRecoverStaleBondIgnoresSingleSMPRoundTrip`, `TestMaybeAutoRecoverStaleBondIgnoresSMPAfterSubscription`).
+
+**Resultado esperado:** la recuperación automática debería notarse en segundos/menos de un minuto en vez de varios minutos, sin ningún cambio de comportamiento para el usuario (apagar/encender sigue exactamente igual) ni riesgo nuevo (mismo umbral de evidencia que ya usa el storm, solo una vía de detección más rápida para el mismo tipo de evidencia).
+
