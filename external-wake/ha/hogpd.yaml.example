@@ -1,0 +1,12 @@
+slug: example_hogpd
+version: 0.4.13
+boot: auto
+options:
+  peer: 02:00:00:00:00:01
+  api: 127.0.0.1:8765
+  commission: true
+  commission_window: 10
+  pairing_method: adb
+  adb_target: 192.0.2.20:5555
+  ha_adb_entity: media_player.android_tv_projector
+  auto_rebond: false

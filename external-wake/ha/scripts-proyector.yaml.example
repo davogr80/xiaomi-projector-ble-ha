@@ -1,0 +1,349 @@
+proyector_apagar:
+  alias: Proyector Apagar
+  icon: mdi:projector-off
+  mode: single
+  sequence:
+  - action: script.turn_off
+    target:
+      entity_id: script.proyector_encender
+  - if:
+    - condition: template
+      value_template: '{{ not (states("media_player.android_tv_projector") not
+        in ["unavailable", "unknown"]) }}'
+    then:
+    - action: homeassistant.reload_config_entry
+      target:
+        entity_id: media_player.android_tv_projector
+    - wait_template: '{{ states("media_player.android_tv_projector") not in ["unavailable",
+        "unknown"] }}'
+      timeout:
+        seconds: 30
+      continue_on_timeout: false
+  - if:
+    - condition: template
+      value_template: '{{ states("media_player.android_tv_projector") not in ["off",
+        "standby", "unavailable", "unknown"] }}'
+    then:
+    - action: androidtv.adb_command
+      target:
+        entity_id: media_player.android_tv_projector
+      data:
+        command: input keyevent 26
+proyector_encender:
+  alias: Proyector Encender
+  icon: mdi:projector
+  mode: single
+  sequence:
+  - action: script.turn_off
+    target:
+      entity_id: script.proyector_apagar
+  - if:
+    - condition: state
+      entity_id: switch.proyector
+      state: 'on'
+    then: []
+    else:
+    - if:
+      - condition: state
+        entity_id: switch.smart_socket_proyector
+        state: 'on'
+      then:
+      - action: switch.turn_off
+        target:
+          entity_id: switch.smart_socket_proyector
+      - delay:
+          seconds: 5
+      - action: switch.turn_on
+        target:
+          entity_id: switch.smart_socket_proyector
+      else:
+      - action: switch.turn_on
+        target:
+          entity_id: switch.smart_socket_proyector
+    - delay:
+        seconds: 55
+    - action: homeassistant.reload_config_entry
+      target:
+        entity_id: media_player.android_tv_projector
+    - wait_template: '{{ not is_state("media_player.android_tv_projector","unavailable")
+        }}'
+      timeout:
+        seconds: 120
+      continue_on_timeout: true
+    - if:
+      - condition: state
+        entity_id: media_player.android_tv_projector
+        state: unavailable
+      then:
+      - action: homeassistant.reload_config_entry
+        target:
+          entity_id: media_player.android_tv_projector
+      - wait_template: '{{ not is_state("media_player.android_tv_projector","unavailable")
+          }}'
+        timeout:
+          seconds: 60
+        continue_on_timeout: true
+proyector_encender_ble:
+  alias: 'Proyector: encender por Bluetooth (USB externo)'
+  icon: mdi:projector
+  mode: single
+  sequence:
+  - if:
+    - condition: state
+      entity_id: switch.smart_socket_proyector
+      state: 'off'
+    then:
+    - action: switch.turn_on
+      target:
+        entity_id: switch.smart_socket_proyector
+    else:
+    - event: miprojlas2_usb_wake
+      event_data:
+        op: wake
+    - delay:
+        seconds: 30
+proyector_mando:
+  alias: 'Proyector: Mando Xiaomi'
+  icon: mdi:remote-tv
+  mode: single
+  fields:
+    boton:
+      name: Botón
+      description: Botón del mando original Xiaomi MiProjLAS2
+      required: true
+      selector:
+        select:
+          options:
+          - power_on
+          - power_off
+          - up
+          - down
+          - left
+          - right
+          - select
+          - back
+          - home
+          - menu
+          - volume_up
+          - volume_down
+  sequence:
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ boton == ''power_on'' }}'
+      sequence:
+      - action: script.proyector_encender_ble
+    - conditions:
+      - condition: template
+        value_template: '{{ boton == ''power_off'' }}'
+      sequence:
+      - action: script.proyector_apagar
+    - conditions:
+      - condition: template
+        value_template: '{{ boton in [''up'', ''down'', ''left'', ''right'', ''select'',
+          ''menu'', ''volume_up'', ''volume_down''] }}'
+      sequence:
+      - action: rest_command.hogpd_key
+        data:
+          key: '{{ boton }}'
+        response_variable: hogpd_res
+      - if: "{{ hogpd_res.get('status') != 200\n   or hogpd_res.get('content') is\
+          \ not mapping\n   or hogpd_res.content.get('ok') is not sameas true }}"
+        then:
+        - stop: HOGPD no pudo enviar la tecla BLE
+          error: true
+    - conditions:
+      - condition: template
+        value_template: '{{ boton == ''back'' }}'
+      sequence:
+      - action: androidtv.adb_command
+        target:
+          entity_id: media_player.android_tv_projector
+        data:
+          command: input keyevent 4
+    - conditions:
+      - condition: template
+        value_template: '{{ boton == ''home'' }}'
+      sequence:
+      - action: androidtv.adb_command
+        target:
+          entity_id: media_player.android_tv_projector
+        data:
+          command: input keyevent 3
+    default:
+    - stop: Botón no reconocido
+      error: true
+proyector_ciclo_respaldo_entidad:
+  alias: 'Proyector: completar ciclo de alimentación de respaldo'
+  mode: single
+  sequence:
+  - action: switch.turn_off
+    target:
+      entity_id: switch.smart_socket_proyector
+  - delay:
+      seconds: 5
+  - action: switch.turn_on
+    target:
+      entity_id: switch.smart_socket_proyector
+proyector_control_entidad:
+  alias: 'Proyector: control de alimentación desde la entidad'
+  mode: restart
+  sequence:
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ operacion | default('''') == ''on'' }}'
+      sequence:
+      - variables:
+          inicio: '{{ as_timestamp(now()) }}'
+      - if:
+        - condition: template
+          value_template: '{{ states(''media_player.android_tv_projector'') in
+            [''on'',''idle'',''playing'',''paused'',''buffering''] }}'
+        then:
+        - stop: El proyector ya está encendido
+      - if:
+        - condition: template
+          value_template: '{{ is_state(''switch.smart_socket_proyector'',''off'')
+            }}'
+        then:
+        - action: switch.turn_on
+          target:
+            entity_id: switch.smart_socket_proyector
+        - stop: Alimentación restablecida
+      - action: script.proyector_encender_ble
+        continue_on_error: true
+      - wait_template: '{{ states(''media_player.android_tv_projector'') in [''on'',''idle'',''playing'',''paused'',''buffering'']
+          }}'
+        timeout:
+          seconds: 35
+      - if:
+        - condition: template
+          value_template: '{{ states(''media_player.android_tv_projector'') in
+            [''unavailable'',''unknown''] }}'
+        then:
+        - action: homeassistant.reload_config_entry
+          data:
+            entry_id: 01M5MX94X8WEP9H8CCCSVPVB88
+          continue_on_error: true
+        - wait_template: '{{ states(''media_player.android_tv_projector'') in
+            [''on'',''idle'',''playing'',''paused'',''buffering''] }}'
+          timeout:
+            seconds: 15
+        - if:
+          - condition: template
+            value_template: '{{ states(''media_player.android_tv_projector'')
+              in [''unavailable'',''unknown''] }}'
+          then:
+          - action: homeassistant.reload_config_entry
+            data:
+              entry_id: 01M5MX94X8WEP9H8CCCSVPVB88
+            continue_on_error: true
+      - wait_template: '{{ states(''media_player.android_tv_projector'') in [''on'',''idle'',''playing'',''paused'',''buffering'']
+          }}'
+        timeout:
+          seconds: 20
+        continue_on_timeout: true
+      - if:
+        - condition: template
+          value_template: '{{ not wait.completed and is_state(''switch.smart_socket_proyector'',''on'')
+            and not (state_attr(''event.harmony_remote_button'',''button'') == ''PowerOffActivity''
+            and as_timestamp(states.event.harmony_remote_button.last_changed, 0) >
+            inicio) }}'
+        then:
+        - action: script.turn_on
+          target:
+            entity_id: script.proyector_ciclo_respaldo_entidad
+    - conditions:
+      - condition: template
+        value_template: '{{ operacion | default('''') == ''off'' }}'
+      sequence:
+      - action: rest_command.hogpd_key
+        data:
+          key: power
+        response_variable: hogp
+        continue_on_error: true
+      - if:
+        - condition: template
+          value_template: '{{ hogp is not defined or hogp.status|int(0) not in [400,
+            401, 403, 404, 409] }}'
+        then:
+        - delay:
+            seconds: 35
+        - if:
+          - condition: template
+            value_template: '{{ states(''media_player.android_tv_projector'')
+              in [''unavailable'',''unknown''] }}'
+          then:
+          - action: homeassistant.reload_config_entry
+            data:
+              entry_id: 01M5MX94X8WEP9H8CCCSVPVB88
+            continue_on_error: true
+          - wait_template: '{{ states(''media_player.android_tv_projector'') in
+              [''on'',''idle'',''playing'',''paused'',''buffering''] }}'
+            timeout:
+              seconds: 25
+            continue_on_timeout: true
+        - if:
+          - condition: template
+            value_template: '{{ states(''media_player.android_tv_projector'')
+              in [''unavailable'',''unknown''] }}'
+          then:
+          - action: persistent_notification.create
+            data:
+              title: Proyector
+              message: 'Off: Bluetooth aceptado, pero ADB no responde para verificar.
+                Comprueba el proyector físicamente.'
+              notification_id: proyector_off_bt_noverify
+          - stop: BT aceptado; ADB no disponible para verificar
+        - variables:
+            probe_marker: '{{ ''hogp_probe_'' ~ (as_timestamp(now()) * 1000)|int }}'
+        - action: androidtv.adb_command
+          target:
+            entity_id: media_player.android_tv_projector
+          data:
+            command: dumpsys power; echo {{ probe_marker }}
+          continue_on_error: true
+        - if:
+          - condition: template
+            value_template: '{% set r = state_attr(''media_player.android_tv_projector'',''adb_response'')
+              or '''' %}{{ not (probe_marker in r and ''mWakefulness=Awake'' in r
+              and ''Display Power: state=ON'' in r) }}'
+          then:
+          - action: persistent_notification.create
+            data:
+              title: Proyector
+              message: 'Off: Bluetooth enviado, pero no se pudo confirmar el apagado.
+                Comprueba el proyector físicamente.'
+              notification_id: proyector_off_bt_unclear
+          - stop: BT aceptado o incierto; no se confirma proyector aún despierto
+      - if:
+        - condition: template
+          value_template: '{{ states(''media_player.android_tv_projector'') in
+            [''unavailable'',''unknown''] }}'
+        then:
+        - action: homeassistant.reload_config_entry
+          data:
+            entry_id: 01M5MX94X8WEP9H8CCCSVPVB88
+          continue_on_error: true
+        - wait_template: '{{ states(''media_player.android_tv_projector'') in
+            [''on'',''idle'',''playing'',''paused'',''buffering''] }}'
+          timeout:
+            seconds: 25
+          continue_on_timeout: true
+      - action: script.turn_on
+        target:
+          entity_id: script.proyector_apagar
+      - delay:
+          seconds: 20
+      - if:
+        - condition: template
+          value_template: '{{ states(''media_player.android_tv_projector'') in
+            [''unavailable'',''unknown''] }}'
+        then:
+        - action: persistent_notification.create
+          data:
+            title: Proyector
+            message: 'Off: Bluetooth sin suscripción y ADB sin respuesta. Apagado
+              no confirmado.'
+            notification_id: proyector_off_fallido

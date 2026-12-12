@@ -1,0 +1,24 @@
+rest_command:
+  hogpd_key:
+    url: http://127.0.0.1:8765/key
+    method: POST
+    content_type: application/json
+    payload: '{"name": {{ key | tojson }}}'
+    timeout: 5
+  hogpd_commission_start:
+    url: http://127.0.0.1:8765/commission/start
+    method: POST
+    content_type: application/json
+    payload: '{"pairing_method": {{ pairing_method | default("adb") | tojson }}, "window_seconds":
+      {{ window_seconds | default(300) | int }}}'
+    timeout: 10
+  hogpd_state:
+    url: http://127.0.0.1:8765/state
+    method: GET
+    timeout: 5
+  hogpd_commission_pin:
+    url: http://127.0.0.1:8765/commission/pin
+    method: POST
+    content_type: application/json
+    payload: '{"pin": {{ pin | tojson }}}'
+    timeout: 10

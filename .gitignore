@@ -13,3 +13,5 @@ __pycache__/
 /addon-hogpd/hogpd-local-pair
 /xiaomi-projector-ble-ha
 /addon-xiaomi-ble-wake/wake
+/addon-xiaomi-ble-wake/addon-xiaomi-ble-wake
+/askpass.sh

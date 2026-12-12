@@ -1,0 +1,161 @@
+type: grid
+column_span: 1
+cards:
+- type: heading
+  heading: Proyector Xiaomi BLE
+  heading_style: title
+  icon: mdi:projector
+- type: markdown
+  content: MiProjLAS2 · HOGP BLE + ADB
+- type: grid
+  columns: 3
+  square: false
+  cards:
+  - type: button
+    name: Encender
+    show_state: false
+    icon: mdi:power-on
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: power_on
+      confirmation:
+        text: ¿Encender el proyector Xiaomi por BLE?
+  - type: button
+    name: Arriba
+    show_state: false
+    icon: mdi:chevron-up
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: up
+  - type: button
+    name: Apagar
+    show_state: false
+    icon: mdi:power-off
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: power_off
+      confirmation:
+        text: ¿Apagar el proyector?
+  - type: button
+    name: Izquierda
+    show_state: false
+    icon: mdi:chevron-left
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: left
+  - type: button
+    name: OK
+    show_state: false
+    icon: mdi:checkbox-blank-circle-outline
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: select
+  - type: button
+    name: Derecha
+    show_state: false
+    icon: mdi:chevron-right
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: right
+  - type: button
+    name: Atrás
+    show_state: false
+    icon: mdi:arrow-u-left-top
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: back
+  - type: button
+    name: Abajo
+    show_state: false
+    icon: mdi:chevron-down
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: down
+  - type: button
+    name: Menú
+    show_state: false
+    icon: mdi:menu
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: menu
+  - type: button
+    name: Vol −
+    show_state: false
+    icon: mdi:volume-minus
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: volume_down
+  - type: button
+    name: Inicio
+    show_state: false
+    icon: mdi:home-outline
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: home
+  - type: button
+    name: Vol +
+    show_state: false
+    icon: mdi:volume-plus
+    tap_action:
+      action: perform-action
+      perform_action: script.turn_on
+      target:
+        entity_id: script.proyector_mando
+      data:
+        variables:
+          boton: volume_up
