@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 )
 
 // haADB is configured once at start-up from --ha-adb-entity.
@@ -49,7 +50,17 @@ func configureHAADB(entity string) error {
 
 // haADBShell runs one shell command through androidtv.adb_command and returns
 // its stdout. Errors are phrased so adbDeviceOffline-style retries still work.
+// haADBMu serializes relay calls: the projector's adbd accepts one session, so
+// a blocking `am start -W` and a UIAutomator dump issued together make the HA
+// relay time out (0.4.12, seen on the automatic re-pair after a reboot).
+var haADBMu sync.Mutex
+
 func haADBShell(ctx context.Context, shellCmd string) ([]byte, error) {
+	haADBMu.Lock()
+	defer haADBMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("adb: device offline (ha relay: %v)", err)
+	}
 	body, err := json.Marshal(map[string]string{"entity_id": haADB.entity, "command": shellCmd})
 	if err != nil {
 		return nil, err
