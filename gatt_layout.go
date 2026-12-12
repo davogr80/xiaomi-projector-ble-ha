@@ -106,3 +106,13 @@ func reportMapValue() []byte {
 	copy(out, verifiedReportMap)
 	return out
 }
+
+// withBattery appends Battery Service (180F) with Battery Level (2A19). The
+// original Xiaomi remote exposes it and the projector shows its battery icon;
+// the Pi did not (0.4.8).
+func withBattery(nodes []gattNode) []gattNode {
+	return append(nodes,
+		gattNode{Path: "/hogpd/bas", Kind: kindService, UUID: "180f"},
+		gattNode{Path: "/hogpd/bas/level", Kind: kindCharacteristic, UUID: "2a19", Flags: []string{"read", "notify"}},
+	)
+}

@@ -110,3 +110,14 @@ func TestNodeByPath(t *testing.T) {
 		t.Fatal("nodeByPath encontró un nodo inexistente")
 	}
 }
+
+func TestWithBatteryAddsOnlyBAS(t *testing.T) {
+	base := hidProfileNodes(false)
+	got := withBattery(base)
+	if len(got) != len(base)+2 {
+		t.Fatalf("nodes=%d", len(got))
+	}
+	if got[len(got)-1].UUID != "2a19" || got[len(got)-2].UUID != "180f" {
+		t.Fatal("battery nodes missing")
+	}
+}

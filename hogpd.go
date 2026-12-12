@@ -49,7 +49,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 
 	d := &daemon{
 		c: c, peer: peer, root: "/hogpd", ch: "/hogpd/hid/report",
-		nodes: hidProfileNodes(opts.ExtraGATT), obs: liveLink, adbTarget: opts.ADBTarget,
+		nodes: withBattery(hidProfileNodes(opts.ExtraGATT)), obs: liveLink, adbTarget: opts.ADBTarget,
 		passkeyFIFOPath: opts.PasskeyFIFO, autoRebond: opts.AutoRebond,
 	}
 	d.report = &arrowReport{
@@ -156,7 +156,7 @@ func (d *daemon) registerGATT() error {
 	for _, n := range d.nodes {
 		path := dbus.ObjectPath(n.Path)
 		switch n.UUID {
-		case "1812", "180a":
+		case "1812", "180a", "180f":
 			add(path, "org.bluez.GattService1", map[string]interface{}{"UUID": n.UUID, "Primary": true})
 		case "2a4b":
 			add(path, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": n.UUID, "Service": d.root + "/hid", "Flags": n.Flags})
@@ -174,6 +174,9 @@ func (d *daemon) registerGATT() error {
 			if err := d.c.Export(val{1, 1}, path, "org.bluez.GattDescriptor1"); err != nil {
 				return err
 			}
+		case "2a19":
+			add(path, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": n.UUID, "Service": d.root + "/bas", "Flags": n.Flags})
+			d.exportChar(path, val{100})
 		case "2a50":
 			add(path, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": n.UUID, "Service": d.root + "/dis", "Flags": n.Flags})
 			d.exportChar(path, pnpValue{peer: d.peer, trace: true})
