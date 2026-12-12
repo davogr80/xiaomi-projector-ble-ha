@@ -38,6 +38,7 @@ func modeObservesHCI(mode string) bool {
 
 // linkState is an immutable, coherent view of the observed connection.
 type linkState struct {
+	encrypted  bool
 	handle     uint16
 	tracked    bool
 	generation uint64
@@ -58,6 +59,7 @@ func linkOK(s linkState, subGen uint64, subscribed bool) bool {
 // listening to anymore (reason 0x08 twice during the pre-send wait, then
 // POWER_SIGNAL_EMITTED regardless).
 type linkObserver struct {
+	encrypted              bool
 	mu                     sync.Mutex
 	peer                   [6]byte
 	handle                 uint16
@@ -199,7 +201,7 @@ func (d *linkObserver) observability(now time.Time) obsReport {
 func (d *linkObserver) snapshot() linkState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return linkState{handle: d.handle, tracked: d.tracked, generation: d.generation.Load(), monitorOK: !d.monitorFailed.Load()}
+	return linkState{encrypted: d.encrypted, handle: d.handle, tracked: d.tracked, generation: d.generation.Load(), monitorOK: !d.monitorFailed.Load()}
 }
 
 // connectionAttempts reports how many LE Connection Complete events (any peer,
@@ -322,6 +324,11 @@ func (d *linkObserver) accept(b []byte) string {
 			return fmt.Sprintf("LOCAL_DISCONNECT_COMMAND handle=0x%04x reason=0x%02x", d.handle, p[5])
 		}
 	case 3:
+		// HCI Encryption Change v1/v2: bind the result to this peer and handle.
+		if ((len(p) == 6 && p[0] == 8 && p[1] == 4) || (len(p) == 7 && p[0] == 0x59 && p[1] == 5)) && d.tracked && binary.LittleEndian.Uint16(p[3:5]) == d.handle {
+			d.encrypted = p[2] == 0 && p[5] == 1
+			return fmt.Sprintf("ENCRYPTED enabled=%v", d.encrypted)
+		}
 		if len(p) >= 14 && p[0] == 0x3e && (p[2] == 1 || p[2] == 10 || p[2] == 0x29) {
 			d.leConnAttempts++
 			handle := binary.LittleEndian.Uint16(p[4:6])
@@ -334,6 +341,7 @@ func (d *linkObserver) accept(b []byte) string {
 			if bytes.Equal(p[8:14], d.peer[:]) {
 				d.handle = handle
 				d.tracked = true
+				d.encrypted = false
 				d.generation.Add(1)
 				d.noteConnectedLocked(time.Now())
 				return fmt.Sprintf("CONNECTED handle=0x%04x", handle)

@@ -7,7 +7,7 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
-const daemonVersion = "0.4.12"
+const daemonVersion = "0.4.13"
 
 // daemonOptions controls the daemon, including its opt-in pairing window.
 type daemonOptions struct {
@@ -114,7 +114,8 @@ type daemon struct {
 	kickCount       int
 
 	// maybeRecoverUnsubscribed state (daemon_unsub_recover.go).
-	unsubLinkedSince time.Time
+	unsubLinkedSince        time.Time
+	resumeEligible, resumed bool
 	// silentRecoveryAttemptAt bounds the wait before a silent loss triggers
 	// one recovery attempt; it is reset when the subscription returns.
 	silentRecoveryAttemptAt time.Time
@@ -229,7 +230,7 @@ func (d *daemon) freshGate() (gateState, error) {
 	}
 	snap := d.obs.snapshot()
 	d.mu.Lock()
-	armed := d.armed
+	armed := d.armed && (!d.resumed || snap.encrypted)
 	captured := d.captured
 	capture := d.captureGen
 	d.mu.Unlock()

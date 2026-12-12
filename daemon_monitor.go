@@ -11,14 +11,25 @@ func (d *daemon) refresh() {
 	bonded, connected, peers, err := d.peerFacts()
 	ownerStale := d.bluezOwnerChanged()
 	snap := d.obs.snapshot()
-	subscribed := d.report.subscribed.Load()
+
 	now := time.Now()
 
 	d.mu.Lock()
 	prevBlocked, prevBonded, prevStale := d.blocked, d.bonded, d.bluezStale
 	prevSubscribed := d.subscribedSeen
+	subscribed := d.report.subscribed.Load()
 	if ownerStale {
 		d.bluezStale = true
+	}
+	// BlueZ retains the CCC in memory for bonded peers. Never synthesize a
+	// subscription or reuse a generation: require a previously validated report,
+	// the same BlueZ process, a single peer and a new encrypted connection.
+	if err != nil || !bonded || !subscribed || !snap.monitorOK || d.bluezStale || len(peers) > 1 || (len(peers) == 1 && peers[0] != string(d.peer)) {
+		d.resumeEligible = false
+	}
+	if d.resumeEligible && connected && len(peers) == 1 && snap.tracked && snap.encrypted && !d.commissioning && (!d.captured || d.captureGen != snap.generation) {
+		d.armed, d.captured, d.captureGen, d.resumed = true, true, snap.generation, true
+		fmt.Printf("HOGPD_CCC_RESUMED generation=%d\n", snap.generation)
 	}
 	if err != nil {
 		d.blocked = blockBondUnavailable
@@ -39,7 +50,7 @@ func (d *daemon) refresh() {
 			d.blocked = blockMonitorDown
 		case !snap.tracked:
 			d.blocked = blockLinkNotTracked
-		case !subscribed || !d.armed || !d.captured:
+		case !subscribed || !d.armed || !d.captured || (d.resumed && !snap.encrypted):
 			d.blocked = blockNotSubscribed
 		default:
 			d.blocked = gateReason(gateState{
@@ -54,6 +65,9 @@ func (d *daemon) refresh() {
 				ConnectedPeers:       peers,
 			})
 		}
+	}
+	if d.blocked == "" && !d.resumed && connected {
+		d.resumeEligible = true
 	}
 	if subscribed && !prevSubscribed {
 		d.lastSubscribedAt = now

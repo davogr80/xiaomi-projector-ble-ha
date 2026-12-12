@@ -55,6 +55,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 	d.report = &arrowReport{
 		onStart: func() {
 			d.mu.Lock()
+			d.resumeEligible, d.resumed = false, false
 			d.armed = true
 			d.captured = false
 			d.captureGen = 0
@@ -66,6 +67,7 @@ func runDaemon(c *dbus.Conn, peer dbus.ObjectPath, address string, opts daemonOp
 		},
 		onStop: func() {
 			d.mu.Lock()
+			d.resumeEligible, d.resumed = false, false
 			d.armed = false
 			d.captured = false
 			d.captureGen = 0
