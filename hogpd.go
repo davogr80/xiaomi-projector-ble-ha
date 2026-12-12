@@ -343,7 +343,13 @@ func (d *daemon) addAdvertising() error {
 			return err
 		}
 	}
-	data := advertisingData(verifiedAdvData(), verifiedScanRsp())
+	ad, rsp := verifiedAdvData(), verifiedScanRsp()
+	d.mu.Lock()
+	if d.bonded && !d.commissioning {
+		ad, rsp = reconnectAdvertisement()
+	}
+	d.mu.Unlock()
+	data := advertisingData(ad, rsp)
 	if data == nil {
 		return fmt.Errorf("payload de anuncio inválido")
 	}

@@ -100,3 +100,26 @@ func advertisingTimeout(params []byte) uint16 {
 	}
 	return binary.LittleEndian.Uint16(params[7:9])
 }
+
+// reconnectAdvertisement is the advertisement used while a bond already
+// exists and no commissioning window is open. Android's BleRemoteController
+// scan callback (isGoodHogpRc) treats any nearby advertiser that has the Xiaomi
+// RC name AND the HOGP service UUID (0x1812) as a remote in pairing mode and
+// calls removeBond() when it is already bonded. Dropping the UUID16 list keeps
+// the advertisement connectable for the bonded host (it connects by address)
+// without matching that rule.
+func reconnectAdvertisement() (ad, scanRsp []byte) {
+	ad, scanRsp = verifiedAdvData(), verifiedScanRsp()
+	for start := 0; start < len(ad); {
+		end := start + 1 + int(ad[start])
+		if end > len(ad) {
+			break
+		}
+		if ad[start+1] == 0x02 || ad[start+1] == 0x03 {
+			ad = append(ad[:start:start], ad[end:]...)
+			continue
+		}
+		start = end
+	}
+	return ad, scanRsp
+}
