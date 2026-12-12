@@ -128,7 +128,6 @@ func (d *daemon) monitor() {
 		d.maybeStartAddRemote(time.Now())
 		d.maybeAutoRecoverStaleBond(time.Now())
 		d.maybeAutoRecoverSilent(time.Now())
-		d.maybeKickUnsubscribed(time.Now())
 
 		snap := d.obs.snapshot()
 		d.mu.Lock()
