@@ -107,7 +107,15 @@ func (d *daemon) maybeAutoRecoverStaleBond(now time.Time) {
 	// the OLD bond; they must not also veto advertising for the fresh
 	// window about to open.
 	d.obs.clearStorm()
-	if apiErr := startFreshADBCommission(d); apiErr != nil {
+	var apiErr *apiError
+	for attempt := 0; attempt < 3; attempt++ {
+		if apiErr = startFreshADBCommission(d); apiErr == nil {
+			break
+		}
+		fmt.Printf("HOGPD_AUTO_RECOVERY_COMMISSION_RETRY attempt=%d detail=%q\n", attempt+1, apiErr.Reason)
+		time.Sleep(3 * time.Second)
+	}
+	if apiErr != nil {
 		fmt.Printf("HOGPD_AUTO_RECOVERY_COMMISSION_FAILED detail=%q\n", apiErr.Reason)
 		return
 	}
@@ -167,7 +175,15 @@ func (d *daemon) maybeAutoRecoverSilent(now time.Time) {
 		fmt.Println("HOGPD_BOND_REMOVED")
 	}
 	d.obs.clearStorm()
-	if apiErr := startFreshADBCommission(d); apiErr != nil {
+	var apiErr *apiError
+	for attempt := 0; attempt < 3; attempt++ {
+		if apiErr = startFreshADBCommission(d); apiErr == nil {
+			break
+		}
+		fmt.Printf("HOGPD_AUTO_RECOVERY_COMMISSION_RETRY attempt=%d detail=%q\n", attempt+1, apiErr.Reason)
+		time.Sleep(3 * time.Second)
+	}
+	if apiErr != nil {
 		fmt.Printf("HOGPD_AUTO_RECOVERY_COMMISSION_FAILED detail=%q\n", apiErr.Reason)
 		return
 	}

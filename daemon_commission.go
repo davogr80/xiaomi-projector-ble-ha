@@ -603,9 +603,16 @@ func (d *daemon) startCommissionReserved(until time.Time, fifo, method string) e
 		d.abortCommission()
 		return fmt.Errorf("default agent: %w", err)
 	}
-	if err := d.setPairable(true); err != nil {
+	var perr error
+	for attempt := 0; attempt < 6; attempt++ {
+		if perr = d.setPairable(true); perr == nil {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	if perr != nil {
 		d.abortCommission()
-		return fmt.Errorf("pairable: %w", err)
+		return fmt.Errorf("pairable: %T %v", perr, perr)
 	}
 	fmt.Printf("HOGPD_COMMISSIONING_WINDOW seconds=%d peer_only=true agent=%s\n",
 		int(time.Until(until).Seconds()), capability)
