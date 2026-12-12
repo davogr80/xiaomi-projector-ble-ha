@@ -176,7 +176,7 @@ func (d *daemon) registerGATT() error {
 			}
 		case "2a50":
 			add(path, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": n.UUID, "Service": d.root + "/dis", "Flags": n.Flags})
-			d.exportChar(path, pnpValue{peer: d.peer, trace: false})
+			d.exportChar(path, pnpValue{peer: d.peer, trace: true})
 		case "2a4c":
 			add(path, "org.bluez.GattCharacteristic1", map[string]interface{}{"UUID": n.UUID, "Service": d.root + "/hid", "Flags": n.Flags})
 			d.exportChar(path, &writableChar{})
