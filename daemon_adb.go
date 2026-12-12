@@ -230,6 +230,10 @@ const addRemoteAction = "com.xiaomi.mitv.settings.ADD_REMOTE"
 const (
 	addRemoteDelay   = 5 * time.Second
 	addRemoteBackoff = 20 * time.Second
+	// addRemoteAfterOK keeps the supervisor from relaunching the pairing screen
+	// while Android is still negotiating the PIN after a successful launch
+	// (0.4.11: a second launch right after OK hit ha relay 500 and killed it).
+	addRemoteAfterOK = 60 * time.Second
 )
 
 // adbStartAddRemote launches the pairing screen through the already configured
@@ -288,7 +292,11 @@ func (d *daemon) maybeStartAddRemote(now time.Time) {
 
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	_ = adbStartAddRemote(ctx, target, deadline)
+	if err := adbStartAddRemote(ctx, target, deadline); err == nil {
+		d.mu.Lock()
+		d.addRemoteNextAt = time.Now().Add(addRemoteAfterOK)
+		d.mu.Unlock()
+	}
 }
 
 // addRemoteDeadline is the pure budget calculation maybeStartAddRemote uses,
