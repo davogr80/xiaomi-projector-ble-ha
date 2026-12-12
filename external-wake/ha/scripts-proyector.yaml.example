@@ -41,9 +41,8 @@ proyector_apagar:
             seconds: 15
           continue_on_timeout: true
     default: []
-  # Apagado preferente: Bluetooth (HOGP `power`) con reintento de hasta 15s.
-  # ADB (keyevent 26) queda como respaldo automático solo si el proyector
-  # seguía encendido tras el intento BLE, o si HOGPD no estaba bonded+connected.
+  # Nivel 1 ya intentado arriba: Bluetooth (HOGP `power`), hasta 15s.
+  # Nivel 2: ADB (keyevent 26), solo si el proyector seguía encendido.
   - if:
     - condition: template
       value_template: '{{ states(''media_player.android_tv_projector'') not in
@@ -54,6 +53,30 @@ proyector_apagar:
         entity_id: media_player.android_tv_projector
       data:
         command: input keyevent 26
+    - wait_template: '{{ states(''media_player.android_tv_projector'') in [''off'',
+        ''standby'', ''unavailable'', ''unknown''] }}'
+      timeout:
+        seconds: 10
+      continue_on_timeout: true
+  # Nivel 3 (último recurso): si ni Bluetooth ni ADB apagaron el proyector,
+  # se corta la alimentación por el enchufe inteligente. El encendido
+  # (proyector_encender / proyector_encender_ble) ya enciende el enchufe si
+  # estaba apagado, así que no deja al proyector sin forma de volver a encenderse.
+  - if:
+    - condition: template
+      value_template: '{{ states(''media_player.android_tv_projector'') not in
+        [''off'', ''standby'', ''unavailable'', ''unknown''] and is_state(''switch.smart_socket_proyector'',''on'')
+        }}'
+    then:
+    - action: persistent_notification.create
+      data:
+        title: Proyector
+        message: Ni Bluetooth ni ADB apagaron el proyector; se corta la alimentación
+          por el enchufe.
+        notification_id: proyector_off_fallback_enchufe
+    - action: switch.turn_off
+      target:
+        entity_id: switch.smart_socket_proyector
 proyector_encender:
   alias: Proyector Encender
   icon: mdi:projector
