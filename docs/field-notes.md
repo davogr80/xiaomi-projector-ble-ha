@@ -693,3 +693,16 @@ pudo llegar tarde a una ventana ya cerrada, nuevas conexiones se cortaban
 inmediatamente (`LINK DISCONNECTED reason=0x13`) sin siquiera pedir PIN. Se
 resolvió con `bluetoothctl remove <peer>` en la Pi (sin tocar nada en el
 proyector) y reemparejando de cero.
+
+## 10. ADB por HA: adbd de una sola sesión (2026-12-12, 0.4.3)
+
+El adbd del MiProjLAS2 (Android 6.0.1) atiende una sola sesión TCP. La
+integración `androidtv` de HA la mantiene siempre, así que el cliente nativo
+de hogpd recibía `device offline ... i/o timeout` y nunca leía el PIN.
+Comprobado: con la integración descargada el CNXN respondía `AUTH` al
+instante; con ella cargada no respondía.
+
+Arreglo: opción `ha_adb_entity` (p. ej. `media_player.android_tv_192_168_1_199`).
+Los comandos shell se retransmiten por `androidtv.adb_command` (Supervisor
+proxy, requiere `homeassistant_api: true`). Validado en campo: ADDREMOTE_OK al
+primer intento, PASSKEY_FOUND en ~3,5 s, bond y suscripción HOGP completados.
