@@ -1,3 +1,16 @@
+> ⚠️ **DEPRECADO (15/12/2026).** Este add-on (`hogpd`, Supervisor `a8434a44_hogpd`) fue
+> **desinstalado de Home Assistant** y sustituido por la app fusionada en
+> **[`davogr80/miprojlas2-ble-control`](https://github.com/davogr80/miprojlas2-ble-control)**
+> (add-on `miprojlas2`, slug Supervisor `7f0d3c83_miprojlas2`), que integra este mismo
+> daemon HOGP (mando BLE completo, auto_rebond, fallback ADB) **más** el encendido por
+> wake BLE vía la ESP32 XIAO-C3 (`POST /power_on`), en una sola app.
+>
+> El código del daemon (`hogp/`) sigue viviendo en ese repo nuevo, no se ha reescrito desde
+> cero. Este repo se conserva solo como archivo histórico de la investigación (ver
+> `docs/daemon.md`) — no instalar ni usar en producción. Detalle completo de la fusión y
+> del incidente de instalación en paralelo en la nota de Obsidian
+> `2026-12-12 MiProjLAS2 - HOGP 0.4.3-0.4.6 cierre.md`.
+
 # Xiaomi MiProjLAS2 como receptor de un segundo mando BLE
 
 Experimento con Raspberry Pi 5, HAOS / BlueZ y Xiaomi MiProjLAS2 (Android 6.0.1). La Pi usa **su propia dirección Bluetooth y el código que muestra el Xiaomi**. El mando físico se conserva. Solo para equipos propios y una ventana de prueba acordada; no ejecutar sobre una pareja que ya funciona.
